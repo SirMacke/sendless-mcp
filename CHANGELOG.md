@@ -8,7 +8,8 @@ All notable changes are listed here. The project follows
 ### Docs
 
 - Shorter README: pitch, why, how it works, quick start and a compact tool
-  table. The details moved, unchanged, into `docs/`: `threat-model.md`,
+  table. The details moved into `docs/` (unchanged, except
+  `configuration.md`, which adds a config reference): `threat-model.md`,
   `comparison.md`, `configuration.md` (config reference, MCP client setup,
   systemd units), `security.md` (limits and security notes), `tools.md` and
   `development.md`.

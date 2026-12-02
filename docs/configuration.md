@@ -131,5 +131,5 @@ comments in the unit files explain each setting.
 1. Add a `[mailboxes.<key>]` table to the config.
 2. Store its password in `/etc/sendless-mcp/<key>/imap-password` (folder 0700).
 3. `sudo systemctl enable --now sendless-mcp@<key>.socket`
-4. Run `sendless-mcp <key> --check` as the agent's user and register another
+4. Run `/opt/sendless-mcp/bin/sendless-mcp <key> --check` as the agent's user and register another
    MCP server with `<key>` as its argument.

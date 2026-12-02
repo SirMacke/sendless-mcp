@@ -43,7 +43,8 @@ cd sendless-mcp
 sudo python3 -m venv /opt/sendless-mcp
 sudo /opt/sendless-mcp/bin/pip install .
 
-# 2. Write the config (no secrets): set address, imap_host and username.
+# 2. Write the config (no secrets): set address and imap_host (username is
+#    optional); delete the example reply_aliases line and [mailboxes.personal] table.
 sudo install -d -m 0755 /etc/sendless-mcp
 sudo install -m 0644 examples/config.toml /etc/sendless-mcp/config.toml
 sudoedit /etc/sendless-mcp/config.toml
