@@ -1,0 +1,66 @@
+# IMAP broker for one mailbox, started on demand by sendless-mcp@%i.socket.
+# Do not enable or start this unit directly; the broker refuses to run
+# without the socket that systemd passes it.
+
+[Unit]
+Description=sendless-mcp IMAP broker for mailbox %i
+Requires=sendless-mcp@%i.socket
+
+[Service]
+# The installed entry point. Install it root-owned (for example in a venv
+# under /opt) so the agent's user cannot change the code that holds the
+# password. The broker also refuses a config file that non-root users can
+# write.
+ExecStart=/opt/sendless-mcp/bin/sendless-mcp --config /etc/sendless-mcp/config.toml %i broker
+
+# A transient unprivileged user per mailbox, with no home and no login. The
+# agent's user cannot read this process's memory, environment or files.
+# Mailbox keys are limited to 22 characters so this name fits 31.
+DynamicUser=yes
+User=sendless-%i
+
+# The password file stays root:root 0600. systemd copies it into a private
+# credential directory that only this service can read.
+LoadCredential=imap-password:/etc/sendless-mcp/%i/imap-password
+
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+
+# Sandbox. The broker needs only: Python and its standard library, the
+# config in /etc, the credential, the socket from systemd, DNS and TCP to the
+# IMAP server, and the system CA certificates for TLS. Check the result with
+#   systemd-analyze security sendless-mcp@work.service
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# CPython runs no JIT by default, so it needs no writable executable memory.
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+DevicePolicy=closed
+# Unix socket from systemd, plus TCP to the IMAP server.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# A draft with 20 MiB of attachments peaks at about 275 MiB RSS.
+MemoryMax=384M
+TasksMax=8
+LimitNOFILE=32

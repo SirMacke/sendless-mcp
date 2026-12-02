@@ -1,0 +1,42 @@
+# sendless-mcp configuration.
+#
+# Install as /etc/sendless-mcp/config.toml, owned by root with mode 0644. The
+# broker refuses a file (or a folder above it) that anyone but root can write,
+# because a changed imap_host could send the IMAP password to another server.
+#
+# This file holds no secrets. Each mailbox's IMAP password goes in a separate
+# root-only file that systemd hands to that mailbox's broker; see
+# examples/systemd/. Unknown keys, including "password", are refused.
+
+# The only folder the MCP client reads draft attachments from. "~" is the home
+# of the user running the MCP client (the agent). Create it with mode 0700.
+outbox = "~/mail-outbox"
+
+# Generated drafts get Message-IDs like <mcp-draft-<sha256>@your-domain>.
+# Keep this stable: a repeated identical save_draft is detected by Message-ID.
+id_prefix = "mcp"
+
+# One table per mailbox. The key (here "work") names the mailbox on the
+# command line, in message references and in the systemd instance name:
+# lowercase letters, digits and "-", starting with a letter.
+[mailboxes.work]
+# The mailbox address. Drafts use it as From unless a reply alias is chosen.
+address = "me@example.com"
+# IMAP over implicit TLS (IMAPS). STARTTLS and plain IMAP are not supported.
+imap_host = "imap.example.com"
+imap_port = 993
+# IMAP login, if it differs from address. Use an app password or a separate
+# identity that can use IMAP but not send mail, if your provider offers one.
+username = "me@example.com"
+# Unix socket of this mailbox's broker; must match ListenStream= in the
+# socket unit. Default: /run/sendless-mcp-<key>.sock
+socket = "/run/sendless-mcp-work.sock"
+# Optional. Other From addresses that deliver to this mailbox. A draft may use
+# one only when replying to an Inbox message addressed solely to that alias,
+# and only to the original's Reply-To or From address.
+reply_aliases = ["sales@example.com"]
+
+# A second mailbox with only the required keys.
+[mailboxes.personal]
+address = "me@example.net"
+imap_host = "imap.example.net"

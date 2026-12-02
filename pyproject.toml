@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sendless-mcp"
+dynamic = ["version"]
+description = "Send-free IMAP MCP server: agents read mail and write drafts; the password stays in a separate broker process."
+readme = "README.md"
+# 3.11+: tomllib and strict base64 decoding.
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "SirMacke" }]
+keywords = ["mcp", "imap", "email", "drafts", "agents", "model-context-protocol", "systemd"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: No Input/Output (Daemon)",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Email :: Post-Office :: IMAP",
+    "Topic :: Security",
+]
+# No third-party dependencies: the standard library only.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/SirMacke/sendless-mcp"
+Issues = "https://github.com/SirMacke/sendless-mcp/issues"
+Changelog = "https://github.com/SirMacke/sendless-mcp/blob/main/CHANGELOG.md"
+
+[project.scripts]
+sendless-mcp = "sendless_mcp.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "sendless_mcp.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

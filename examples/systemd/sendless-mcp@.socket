@@ -1,0 +1,26 @@
+# Socket for one mailbox's broker. Instance name = mailbox key in
+# /etc/sendless-mcp/config.toml, e.g. sendless-mcp@work.socket.
+#
+#   sudo systemctl enable --now sendless-mcp@work.socket
+#
+# systemd owns the socket and starts sendless-mcp@work.service on the first
+# connection. The broker serves one connection at a time (Accept=no), which
+# is what lets repeated identical draft saves deduplicate.
+
+[Unit]
+Description=sendless-mcp socket for mailbox %i
+
+[Socket]
+# Must match the mailbox's "socket" setting (this is the default).
+ListenStream=/run/sendless-mcp-%i.sock
+# Only root and members of SocketGroup may connect. Add the agent's user to
+# this group (groupadd --system sendless-mcp; usermod -aG sendless-mcp AGENT).
+# Anyone who can connect can use every tool on this mailbox.
+SocketUser=root
+SocketGroup=sendless-mcp
+SocketMode=0660
+Backlog=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
