@@ -1,7 +1,7 @@
 # Security policy
 
 sendless-mcp is a security boundary between an AI agent and a mailbox, so
-reports are welcome. The README's [threat model](README.md#threat-model) says
+reports are welcome. The README's [threat model](docs/threat-model.md) says
 what the project aims to stop and what is out of scope.
 
 ## Reporting a vulnerability
