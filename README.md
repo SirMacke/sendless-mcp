@@ -81,7 +81,7 @@ is in Trash. For Codex, `.mcp.json` and more mailboxes, see
 | `read_message` | Reads one Inbox, Sent or Drafts message (text body only). |
 | `search_sent` | Searches Sent by recipient, text, Message-ID or thread. |
 | `search_drafts` | Searches Drafts by recipient, Message-ID or thread. |
-| `save_draft` | Saves a new plain-text draft, optionally a reply with attachments. |
+| `save_draft` | Saves a new plain-text draft, optionally with clickable links, a reply thread or attachments. |
 | `update_draft` | Replaces a draft; the old version goes to Trash. |
 | `set_read` | Sets or clears `\Seen`. |
 | `set_junk` | Sets or clears `$Junk` without moving the message. |

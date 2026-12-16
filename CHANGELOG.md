@@ -3,7 +3,34 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 1.7.0 - 2026-12-17
+
+### Added
+
+- Opt-in `"format": "links"` on `save_draft` and `update_draft`, for every
+  mailbox. The draft becomes a `multipart/alternative` with a `text/plain` and
+  a `text/html` part built from the same body, so mail clients open it in
+  their rich-text editor. `[Title](https://...)` becomes a clickable link
+  (`Title (url)` in the plain part). All other text is escaped; there is no
+  raw HTML. Each line is one `<div>`, so line breaks stay compact and empty
+  lines are kept. URLs must be `http`/`https` to a host name, without
+  credentials, spaces, quotes or parentheses; malformed or unsafe links are
+  refused before login. At most 50 links. See [Links](docs/tools.md#links).
+- Links drafts use content-derived MIME boundaries, so their Message-IDs are
+  repeatable and retries return `already_saved` or `unchanged`. With
+  attachments the layout is `multipart/mixed` with the alternative first.
+  `update_draft` verifies both text parts and every file after saving.
+
+### Changed
+
+- `update_draft` refuses to revise a draft with an HTML body (a links draft,
+  or one a mail client saved from its rich-text editor) unless `format` is
+  given: `"links"` rebuilds it, `"plain"` drops the formatting. Before, such
+  a revision silently became plain text. Plain drafts are unaffected.
+- Plain drafts are unchanged: `format` omitted or `"plain"` writes the same
+  bytes and Message-ID as 1.6.0.
+- Deploy the client and broker together. A 1.6.0 broker refuses calls that
+  pass `format` ("Unexpected or missing mail arguments").
 
 ### Docs
 
