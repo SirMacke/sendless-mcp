@@ -5,8 +5,14 @@
   have at most 10 attachments, 20 MiB decoded in total. Filenames are cut to
   150 UTF-8 bytes. 20 MiB of files makes a message of about 28.7 MB, and many
   receiving servers refuse messages over 25 MB.
-- **Drafts are plain text, with one To recipient.** There is no HTML, Cc or
-  Bcc. Add those in your mail client before sending.
+- **Drafts are plain text, with one To recipient.** There is no Cc or Bcc,
+  and the only HTML is the optional [links format](tools.md#links), which
+  turns `[Title](https://...)` into links and escapes everything else. Add
+  other formatting, Cc and Bcc in your mail client before sending. Check each
+  link's target there before you send: the broker checks that a URL is
+  well-formed, not where it leads.
+- **Your mail client may rewrite a links draft** when you edit it. What it
+  sends is what its editor shows.
 - **Close a draft in your mail client before an agent revises it.** If your
   client still has unsaved local edits, it may save them as a second draft.
   Some clients save an edit by replacing the draft. The agent's reference then

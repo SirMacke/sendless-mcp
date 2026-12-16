@@ -9,6 +9,7 @@ each named operation to fixed IMAP commands. Nothing here can send mail.
 import base64
 import binascii
 import hashlib
+import html
 import imaplib
 import io
 import json
@@ -88,6 +89,17 @@ SEARCH_HEADERS = f"BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC {REPLY_HEADERS})]"
 FOLDER_ROLES = {"sent": rb"\sent", "drafts": rb"\drafts"}
 # Trash is used only as update_draft's copy target, never as a reference scope.
 SPECIAL_USE = {**FOLDER_ROLES, "trash": rb"\trash"}
+# Draft body formats. "links" adds an HTML alternative in which [Title](https://...) is a link.
+BODY_FORMATS = ("plain", "links")
+LINK_LIMIT = 50
+LINK_TITLE_LIMIT = 300
+URL_LIMIT = 2_000
+# A candidate link: the title has no brackets or line breaks, the target no parentheses or spaces.
+# The target is then checked strictly; anything else that looks like link syntax is refused.
+LINK = re.compile(r"\[([^\[\]\r\n]{1,%d})\]\(([^()\s]{1,%d})\)" % (LINK_TITLE_LIMIT, URL_LIMIT))
+# RFC 3986 characters only, without brackets and parentheses: no quotes, angle brackets or spaces.
+URL_CHARACTERS = re.compile(r"https?://[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]+")
+HOST_LABEL = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
 
 
 class DraftWirePolicy(policy.EmailPolicy):
@@ -143,6 +155,15 @@ def tool_specs():
                            f"{OUTBOX or 'the outbox folder'}/ first (cp, not a link) and pass its absolute "
                            "path there. Paths outside that folder, links and hidden names are refused.",
         },
+        "format": {
+            "type": "string",
+            "enum": list(BODY_FORMATS),
+            "description": 'Omit or "plain" for a plain-text draft. "links" also writes an HTML version '
+                           "that mail clients open in their rich-text editor: each [Title](https://...) "
+                           "in body becomes a clickable link (the plain version shows Title (url)), "
+                           "line breaks and blank lines are kept, and everything else stays literal "
+                           "text. No other markup or raw HTML is accepted.",
+        },
     }
     update_fields = {"draft": DRAFT_REF, **draft_fields, "keep_attachments": {
         "type": "boolean",
@@ -176,7 +197,9 @@ def tool_specs():
              "and is kept if it changed meanwhile. Ask the owner to close the draft in their mail "
              "client first. This cannot send. "
              "Attachments: omit attachments to keep the previous draft's files; pass a list to replace "
-             "them, [] to drop them, or a list with keep_attachments true to add to them.",
+             "them, [] to drop them, or a list with keep_attachments true to add to them. "
+             "Format: a draft with formatted (HTML) text is revised only with an explicit format, "
+             '"links" to rebuild it from body or "plain" to drop the formatting.',
              update_fields, ("draft", "to", "subject", "body"),
              read_only=False, destructive=True),
         tool("set_read", "Mark a message read or unread.", {
@@ -485,6 +508,10 @@ def validate(name, args):
             raise MailError("Invalid draft subject.")
         if not isinstance(body, str) or not body.strip() or len(body) > TEXT_LIMIT or "\x00" in body:
             raise MailError("Use a nonempty plain-text draft body within the size limit.")
+        if "format" in args and args["format"] not in BODY_FORMATS:
+            raise MailError('Use format "plain" or "links".')
+        if args.get("format") == "links":
+            link_segments(body)  # Refuses malformed links before login.
 
 
 def result(response):
@@ -685,13 +712,119 @@ def matches_single_address(message, field, address):
     return actual.username == expected.username and actual.domain.lower() == expected.domain.lower()
 
 
-def draft_headers(imap, to, subject, body, reply_to=None, from_address=None):
+def check_link_target(url):
+    """Refuse any link target but a complete http(s) URL to a named host, without credentials."""
+    refused = MailError("Each link needs a complete http:// or https:// URL without spaces, quotes, "
+                        f"angle brackets, parentheses or a user name: {url[:80]}")
+    if not URL_CHARACTERS.fullmatch(url) or re.search(r"%(?![0-9A-Fa-f]{2})", url):
+        raise refused
+    netloc = urllib.parse.urlsplit(url).netloc
+    match = re.fullmatch(r"([A-Za-z0-9.-]{1,253})(?::([0-9]{1,5}))?", netloc)
+    if not match or (match[2] and not 1 <= int(match[2]) <= 65_535):
+        raise refused
+    if not all(HOST_LABEL.fullmatch(label) for label in match[1].split(".")):
+        raise refused
+
+
+def link_segments(body):
+    """The body as (text, url) pieces: url is None for literal text, else text is the link title.
+
+    Only [Title](http(s)://...) is link syntax. Anything else that looks like a
+    link is refused rather than guessed at, so the draft never shows a broken one.
+    """
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    segments, position = [], 0
+
+    def literal(value):
+        if "](" in value:
+            raise MailError("Write each link as [Title](https://...), with a title on one line "
+                            "without brackets, and a URL without spaces or parentheses.")
+        segments.append((value, None))
+
+    for match in LINK.finditer(text):
+        title, url = match.groups()
+        literal(text[position:match.start()])
+        if not title.strip():
+            raise MailError("Each link needs a title: [Title](https://...).")
+        check_link_target(url)
+        segments.append((title, url))
+        position = match.end()
+        if len(segments) > 2 * LINK_LIMIT:
+            raise MailError(f"A draft can have at most {LINK_LIMIT} links.")
+    literal(text[position:])
+    return segments
+
+
+def html_text(value):
+    """Escaped text in which runs of spaces stay visible."""
+    return re.sub(r" (?= )", "&nbsp;", html.escape(value, quote=True))
+
+
+def links_body(body):
+    """The plain and HTML versions of a links draft, built from the same pieces of body.
+
+    Each line becomes one <div>, as rich-text mail editors write them, so a single
+    line break stays a line break and an empty line stays an empty line.
+    """
+    plain, lines = [], [[]]
+    for text, url in link_segments(body):
+        if url is None:
+            plain.append(text)
+            for index, line in enumerate(text.split("\n")):
+                if index:
+                    lines.append([])
+                lines[-1].append(html_text(line))
+        else:
+            plain.append(url if text == url else f"{text} ({url})")
+            lines[-1].append(f'<a href="{html.escape(url, quote=True)}">{html_text(text)}</a>')
+    rows = ["".join(line) for line in lines]
+    while rows and not rows[-1].strip():
+        rows.pop()
+    rows = ["<div>" + (re.sub(r"^ ", "&nbsp;", row) or "<br>") + "</div>" for row in rows]
+    return "".join(plain), "<html><body>\n" + "\n".join(rows) + "\n</body></html>\n"
+
+
+def set_body(mail, body, body_format=None):
+    """A plain-text body, or for format "links" a text/plain and text/html alternative."""
+    if body_format != "links":
+        mail.set_content(body)
+        return
+    plain, markup = links_body(body)
+    mail.set_content(plain)
+    mail.add_alternative(markup, subtype="html")
+    for part in mail.iter_parts():
+        del part["MIME-Version"]  # Belongs on the message only.
+    # A boundary derived from the content keeps the Message-ID repeatable.
+    digest = hashlib.sha256(plain.encode("utf-8") + b"\0" + markup.encode("utf-8")).hexdigest()
+    mail.set_boundary(f"{ID_PREFIX}-alt-{digest[:40]}")
+    # Leave room for threading headers, and keep the body within what the broker reads back.
+    if len(mail.as_bytes()) > MAIL_BYTES - 16_384:
+        raise MailError("The draft with links is too large. Shorten the body.")
+
+
+def body_text(part):
+    """A broker-written body: its text, or (plain, html) for a links draft; else None."""
+    def text(item):
+        content = item.get_content()
+        if not isinstance(content, str):
+            raise ValueError("not text")
+        return content.replace("\r\n", "\n").rstrip("\n")
+    if part.get_content_type() == "text/plain":
+        return text(part)
+    if part.get_content_type() == "multipart/alternative":
+        children = list(part.iter_parts())
+        if [child.get_content_type() for child in children] == ["text/plain", "text/html"]:
+            return tuple(text(child) for child in children)
+    return None
+
+
+def draft_headers(imap, to, subject, body, reply_to=None, from_address=None, body_format=None):
     sender = from_address or MAILBOX.address
     mail = EmailMessage(policy=policy.SMTP)
     mail["From"] = sender
     mail["To"] = to
     mail["Subject"] = subject
-    mail.set_content(body)
+    set_body(mail, body, body_format)
     if reply_to:
         uid = select_message(imap, reply_to)
         _, raw = fetch_message(imap, uid, HEADERS)
@@ -757,7 +890,14 @@ def finish_draft(mail, sender, attachments=()):
     # multipart/mixed: the text body, then each file. The email package writes the
     # headers and body part; the file parts are appended directly, because its
     # line-by-line base64 handling needs several times the broker's memory limit.
-    content = hashlib.sha256(mail.get_content().encode("utf-8"))
+    if mail.get_content_type() == "multipart/alternative":
+        # A links draft: hash both text versions; the alternative becomes the first part.
+        content = hashlib.sha256(b"links")
+        for part in mail.iter_parts():
+            content.update(b"\0" + part.get_content().encode("utf-8"))
+    else:
+        # Unchanged for plain drafts, so their Message-IDs stay the same.
+        content = hashlib.sha256(mail.get_content().encode("utf-8"))
     parts = []
     for item in attachments:
         headers = attachment_part_headers(item)
@@ -784,9 +924,9 @@ def finish_draft(mail, sender, attachments=()):
     return bytes(wire), message_id  # The bytearray is released on return.
 
 
-def compose_draft(imap, to, subject, body, reply_to=None, from_address=None, attachments=()):
+def compose_draft(imap, to, subject, body, reply_to=None, from_address=None, attachments=(), body_format=None):
     """Return the draft's wire bytes, Message-ID and sender."""
-    mail, sender = draft_headers(imap, to, subject, body, reply_to, from_address)
+    mail, sender = draft_headers(imap, to, subject, body, reply_to, from_address, body_format)
     return (*finish_draft(mail, sender, attachments), sender)
 
 
@@ -794,8 +934,8 @@ def with_attachments(entry, attachments):
     return {**entry, "attachments": attachment_summary(attachments)} if attachments else entry
 
 
-def save_draft(imap, to, subject, body, reply_to=None, from_address=None, attachments=()):
-    wire, message_id, sender = compose_draft(imap, to, subject, body, reply_to, from_address, attachments)
+def save_draft(imap, to, subject, body, reply_to=None, from_address=None, attachments=(), format=None):
+    wire, message_id, sender = compose_draft(imap, to, subject, body, reply_to, from_address, attachments, format)
     drafts = special_folder(imap, "drafts")
     result(imap.select(drafts, readonly=True))
     existing = result(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"'))
@@ -913,18 +1053,16 @@ def draft_content(raw):
     files = []
     try:
         message = part_headers(raw, 0, header_end)
-        if message.get_content_maintype() == "multipart":
-            # Only the broker's own layout: a text/plain body, then leaf attachments.
+        if message.get_content_type() == "multipart/mixed":
+            # Only the broker's own layout: a text/plain body or a links alternative,
+            # then leaf attachments.
             children = mime_children(raw, body_start, len(raw), message)
-            if message.get_content_type() != "multipart/mixed" or len(children) < 2:
+            if len(children) < 2:
                 return None
             start, end = children[0]
             if end - start > MAIL_BYTES:
                 return None
-            text = BytesParser(policy=policy.default).parsebytes(raw[start:end])
-            if text.get_content_type() != "text/plain":
-                return None
-            body = text.get_content()
+            body = body_text(BytesParser(policy=policy.default).parsebytes(raw[start:end]))
             for start, end in children[1:]:
                 header_end, body_start = split_headers(raw, start, end)
                 headers = part_headers(raw, start, header_end)
@@ -936,10 +1074,10 @@ def draft_content(raw):
             if len(raw) > MAIL_BYTES:
                 return None
             message = BytesParser(policy=policy.default).parsebytes(raw)
-            body = message.get_content()
+            body = body_text(message)
     except (KeyError, LookupError, UnicodeError, ValueError):
         return None
-    if not isinstance(body, str):
+    if body is None:
         return None
 
     def addresses(field):
@@ -951,7 +1089,7 @@ def draft_content(raw):
         MESSAGE_ID.findall(str(message.get("In-Reply-To", ""))),
         MESSAGE_ID.findall(str(message.get("References", ""))),
         message.get_content_type(),
-        body.replace("\r\n", "\n").rstrip("\n"),
+        body,
         files,
     )
 
@@ -985,14 +1123,25 @@ def is_attachment_part(headers):
     return headers.get_filename() is not None or headers.get_content_type() not in ("text/plain", "text/html")
 
 
-def previous_attachments(imap, uid, headers):
+def has_html_body(headers, raw):
+    """Whether the draft being replaced has formatted text that a plain revision would drop.
+
+    raw is the whole draft, needed only when it is multipart.
+    """
+    if headers.get_content_maintype() != "multipart":
+        return headers.get_content_type() == "text/html"
+    try:
+        return any(part.get_content_type() == "text/html" and part.get_filename() is None
+                   for part, _, _ in mime_leaves(raw, 0, len(raw)))
+    except (LookupError, UnicodeError, ValueError):
+        raise MailError("The previous draft's formatting could not be checked. "
+                        'Pass format "links" or "plain".') from None
+
+
+def previous_attachments(raw, headers):
     """The files a mail client shows on the draft being replaced, carried over by content."""
     if headers.get_content_maintype() != "multipart":
         return []
-    raw = fetch_whole_draft(imap, uid)
-    if raw is None:
-        raise MailError("The previous draft is too large to carry its attachments over. "
-                        "Pass attachments to replace them.")
     kept, total = [], 0
     try:
         for part, start, end in mime_leaves(raw, 0, len(raw)):
@@ -1063,14 +1212,14 @@ def remove_replaced_draft(imap, uid, before):
 
 
 def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=None, attachments=None,
-                 keep_attachments=None):
+                 keep_attachments=None, format=None):
     validity, uid = valid_ref(draft, "drafts")
     capabilities = b" ".join(value for value in result(imap.capability()) if isinstance(value, bytes))
     if b"UIDPLUS" not in capabilities.upper().split():
         raise MailError("The IMAP server does not offer single-message removal, so drafts cannot be revised.")
     if keep_attachments is None:
         keep_attachments = attachments is None
-    mail, sender = draft_headers(imap, to, subject, body, reply_to, from_address)
+    mail, sender = draft_headers(imap, to, subject, body, reply_to, from_address, format)
     drafts = special_folder(imap, "drafts")
     trash = special_folder(imap, "trash")
     if trash == drafts:
@@ -1093,7 +1242,19 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
     old_parent = MESSAGE_ID.findall(str(previous.get("In-Reply-To", "")))
     if old_parent != MESSAGE_ID.findall(str(mail.get("In-Reply-To", ""))):
         raise MailError("A revision must reply to the same message. Pass the original reply_to.")
-    files = previous_attachments(imap, uid, previous) if keep_attachments else []
+    previous_raw = None
+    if previous.get_content_maintype() == "multipart" and (keep_attachments or format is None):
+        previous_raw = fetch_whole_draft(imap, uid)
+        if previous_raw is None:
+            if keep_attachments:
+                raise MailError("The previous draft is too large to carry its attachments over. "
+                                "Pass attachments to replace them.")
+            raise MailError('The previous draft is too large to check its formatting. Pass format "links" or "plain".')
+    if format is None and has_html_body(previous, previous_raw):
+        # Without this, a plain revision would silently drop the draft's links and formatting.
+        raise MailError("The draft being revised has formatted (HTML) text. Pass format \"links\" to "
+                        "rebuild it with links from body, or format \"plain\" to replace it with plain text.")
+    files = previous_attachments(previous_raw, previous) if keep_attachments else []
     for item in attachments or ():
         # Passing a kept file again does not attach it twice.
         if not any((item.filename, item.data) == (other.filename, other.data) for other in files):

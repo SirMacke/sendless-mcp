@@ -1331,7 +1331,12 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
 
     def test_keeps_the_files_a_mail_client_shows_on_its_own_drafts(self):
         server = self.server(raw=client_draft())
-        updated = self.update()
+        # The client's draft has an HTML body, so a revision must name its format.
+        with self.assertRaisesRegex(mail.MailError, "formatted"):
+            self.update()
+        self.assert_untouched(server)
+        self.assertFalse(self.changes(server))
+        updated = self.update(format="plain")
         self.assertEqual(updated["status"], "updated")
         self.assertEqual(files_of(self.revision(server)), [
             ("räkning.pdf", "application/pdf", b"%PDF-1.7 own"),
@@ -1443,3 +1448,298 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
         leaves = mail.mime_leaves(client_draft(), 0, len(client_draft()))
         self.assertEqual([headers.get_content_type() for headers, _, _ in leaves],
                          ["text/plain", "text/html", "image/png", "application/pdf", "image/jpeg"])
+
+
+LINKS_BODY = ("Hi Ann,\nThe plan is ready:\n[Offer & terms](https://example.com/offer?a=1&b=2)\n\n"
+              "Thanks\nThe team")
+
+
+def html_of(raw):
+    return parse(raw).get_body(("html",)).get_content().replace("\r\n", "\n")
+
+
+def plain_of(raw):
+    return parse(raw).get_body(("plain",)).get_content().replace("\r\n", "\n")
+
+
+class LinksDraftTests(unittest.TestCase):
+    """format "links": a text/plain and text/html alternative built from the same body."""
+
+    setUp = MailBoundaryTests.setUp
+    run_tool = MailBoundaryTests.run_tool
+
+    def save(self, body=LINKS_BODY, **args):
+        self.imap.list.return_value = ("OK", [b'(\\HasNoChildren \\Drafts) "/" "Drafts"'])
+        self.imap.uid.return_value = ("OK", [b""])
+        self.imap.append.return_value = ("OK", [b"saved"])
+        saved = self.run_tool("save_draft", to="buyer@example.com", subject="Offer", body=body, **args)
+        return saved, self.imap.append.call_args.args[3]
+
+    def test_links_draft_is_a_plain_and_html_alternative(self):
+        saved, payload = self.save(format="links")
+        message = parse(payload)
+        self.assertEqual(message.get_content_type(), "multipart/alternative")
+        self.assertEqual([part.get_content_type() for part in message.iter_parts()], ["text/plain", "text/html"])
+        self.assertEqual(message["Message-ID"], saved["message_id"])
+        self.assertEqual(message.get_boundary()[:8], "mcp-alt-")
+        plain = plain_of(payload)
+        self.assertEqual(plain.rstrip("\n"), "Hi Ann,\nThe plan is ready:\n"
+                         "Offer & terms (https://example.com/offer?a=1&b=2)\n\nThanks\nThe team")
+        # Each line is one <div>: a line break stays compact and an empty line stays empty.
+        self.assertEqual(html_of(payload), (
+            "<html><body>\n<div>Hi Ann,</div>\n<div>The plan is ready:</div>\n"
+            '<div><a href="https://example.com/offer?a=1&amp;b=2">Offer &amp; terms</a></div>\n'
+            "<div><br></div>\n<div>Thanks</div>\n<div>The team</div>\n</body></html>\n"))
+        self.assertEqual(payload.count(b"MIME-Version"), 1)
+        self.assertTrue(all(len(line) <= 998 for line in payload.split(b"\r\n")))
+        self.assertNotIn(b"\n", payload.replace(b"\r\n", b""))
+        # The default readback shows the plain version.
+        self.imap.uid.side_effect = [("OK", [(b"1 (RFC822.SIZE 9 BODY[]<0> {9}", payload)]), ("OK", [b"42"])]
+        entry = self.run_tool("read_message", message="example:drafts:10:42")
+        self.assertEqual((entry["content_type"], entry["body"].replace("\r\n", "\n")), ("text/plain", plain))
+
+    def test_text_is_escaped_and_never_raw_html(self):
+        body = ('<b>Bold</b> & "quoted" <script>x()</script>\n'
+                "  two  spaces [A <i>&</i> \"title\"](https://example.com/p?q='x'&r=%20#top) end\n"
+                "[https://example.com](https://example.com)")
+        _, payload = self.save(body, format="links")
+        markup = html_of(payload)
+        self.assertNotIn("<b>", markup)
+        self.assertNotIn("<script", markup)
+        self.assertNotIn("<i>", markup)
+        self.assertIn("<div>&lt;b&gt;Bold&lt;/b&gt; &amp; &quot;quoted&quot; &lt;script&gt;x()&lt;/script&gt;</div>",
+                      markup)
+        self.assertIn('<div>&nbsp; two&nbsp; spaces <a href="https://example.com/p?q=&#x27;x&#x27;&amp;r=%20#top">'
+                      "A &lt;i&gt;&amp;&lt;/i&gt; &quot;title&quot;</a> end</div>", markup)
+        self.assertIn('<a href="https://example.com">https://example.com</a>', markup)
+        self.assertEqual(markup.count("<a "), 2)
+        plain = plain_of(payload)
+        self.assertIn("A <i>&</i> \"title\" (https://example.com/p?q='x'&r=%20#top) end\nhttps://example.com\n",
+                      plain)
+
+    def test_unsafe_or_malformed_links_are_refused_before_login(self):
+        bodies = [
+            "[Click](javascript:alert(1))", "[Click](javascript:alert)", "[Img](data:text/html;base64,PHNjcmlwdD4=)",
+            "[Mail](mailto:buyer@example.com)", "[Rel](/relative/path)", "[Proto](//example.com)",
+            "[Ftp](ftp://example.com/file)", "[Upper](HTTPS://example.com)", "[Empty](https://)",
+            "[Space](https://example.com/a b)", "[Paren](https://example.com/a_(b))",
+            "[Quote](https://example.com/\"onmouseover=x)", "[Angle](https://example.com/<script>)",
+            "[User](https://user:pass@example.com)", "[At](https://example.com@evil.example)",
+            "[Host](https://exa_mple.com)", "[Dash](https://-example.com)", "[Dot](https://example..com)",
+            "[Port](https://example.com:99999)", "[Pct](https://example.com/%zz)",
+            "[Idn](https://exämple.com)", "[Bracket](https://[::1]/)", "[](https://example.com)",
+            "[  ](https://example.com)", "[Two\nlines](https://example.com)", "[[Nested]](https://example.com)",
+            "[Unclosed](https://example.com", "Text ](https://example.com)",
+            "[Long](https://example.com/" + "a" * mail.URL_LIMIT + ")",
+            "[" + "t" * (mail.LINK_TITLE_LIMIT + 1) + "](https://example.com)",
+            "\n".join(f"[L{index}](https://example.com/{index})" for index in range(mail.LINK_LIMIT + 1)),
+        ]
+        for body in bodies:
+            with self.subTest(body=body[:60]), self.assertRaises(mail.MailError):
+                self.run_tool("save_draft", to="buyer@example.com", subject="Offer", body=body, format="links")
+        for value in ("html", "markdown", "", "LINKS", True, None, ["links"]):
+            with self.subTest(format=value), self.assertRaisesRegex(mail.MailError, "format"):
+                self.run_tool("save_draft", to="buyer@example.com", subject="Offer", body="Text", format=value)
+        with self.assertRaises(mail.MailError):
+            self.run_tool("update_draft", draft="example:drafts:10:42", to="buyer@example.com", subject="Offer",
+                          body="[Click](javascript:alert(1))", format="links")
+        self.connect.assert_not_called()
+        # The same text is literal in a plain draft, and the limit is exactly LINK_LIMIT.
+        self.assertEqual(self.save("[Click](javascript:alert(1))")[0]["status"], "saved")
+        body = "\n".join(f"[L{index}](https://example.com/{index})" for index in range(mail.LINK_LIMIT))
+        self.assertEqual(html_of(self.save(body, format="links")[1]).count("<a "), mail.LINK_LIMIT)
+        for url in ("http://example.com", "https://sub.example.co.uk:8443/a/b;c?d=e+f&g=%C3%A5#h~i",
+                    "https://192.0.2.1/x", "https://localhost/"):
+            with self.subTest(url=url):
+                self.assertIn(f'href="{mail.html.escape(url)}"', html_of(self.save(f"[x]({url})", format="links")[1]))
+
+    def test_links_drafts_deduplicate_and_plain_ids_stay_the_same(self):
+        first, _ = self.save(format="links")
+        self.imap.uid.return_value = ("OK", [b"42"])
+        again = self.run_tool("save_draft", to="buyer@example.com", subject="Offer", body=LINKS_BODY, format="links")
+        self.assertEqual((again["status"], again["message_id"]), ("already_saved", first["message_id"]))
+        self.assertEqual(self.imap.append.call_count, 1)
+        crlf = mail.compose_draft(None, "buyer@example.com", "Offer", LINKS_BODY.replace("\n", "\r\n"),
+                                  body_format="links")
+        self.assertEqual(crlf[1], first["message_id"])
+        plain = mail.compose_draft(None, "buyer@example.com", "Offer", LINKS_BODY)
+        self.assertEqual(mail.compose_draft(None, "buyer@example.com", "Offer", LINKS_BODY, body_format="plain")[:2],
+                         plain[:2])
+        self.assertNotEqual(plain[1], first["message_id"])
+        self.assertEqual(parse(plain[0]).get_content_type(), "text/plain")
+        # Pinned like plain drafts: the boundaries are derived from the content, never random.
+        digest = "869d4e66da570c2a964913825de626b8ff4ba580c6ca6ba69b4ae490c0864be4"
+        self.assertEqual(mail.compose_draft(None, "test@example.com", "Fixture", "Read [this](https://example.com/a)",
+                                            body_format="links")[1], f"<mcp-draft-{digest}@example.org>")
+        explicit, _ = self.save("Plain text", format="plain")
+        self.assertEqual(explicit["message_id"], mail.compose_draft(None, "buyer@example.com", "Offer", "Plain text")[1])
+
+    def test_links_with_attachments_alias_and_thread(self):
+        raw = (b"To: Example Net <contact@example.net>\r\nFrom: Example Net <contact@example.net>\r\n"
+               b"Reply-To: Buyer <buyer@example.com>\r\nMessage-ID: <form@example.net>\r\n\r\n")
+        self.imap.list.return_value = ("OK", [b'(\\HasNoChildren \\Drafts) "/" "Drafts"'])
+        self.imap.uid.side_effect = [("OK", [(b"1 (UID 2 BODY[HEADER] {106}", raw)]), ("OK", [b""])]
+        self.imap.append.return_value = ("OK", [b"saved"])
+        saved = self.run_tool("save_draft", to="buyer@example.com", subject="Re: Fixture", body=LINKS_BODY,
+                              format="links", from_address="contact@example.net", reply_to="example:10:2",
+                              attachments=wire_items(("quote.pdf", b"%PDF")))
+        payload = self.imap.append.call_args.args[3]
+        message = parse(payload)
+        self.assertEqual((message["From"], message["In-Reply-To"], message.get_content_type()),
+                         ("contact@example.net", "<form@example.net>", "multipart/mixed"))
+        body, attachment = message.iter_parts()
+        self.assertEqual(body.get_content_type(), "multipart/alternative")
+        self.assertEqual([part.get_content_type() for part in body.iter_parts()], ["text/plain", "text/html"])
+        self.assertEqual(files_of(payload), [("quote.pdf", "application/pdf", b"%PDF")])
+        self.assertTrue(saved["message_id"].endswith("@example.net>"))
+        content = mail.draft_content(payload)
+        self.assertEqual((content[-3], len(content[-2]), len(content[-1])), ("multipart/mixed", 2, 1))
+        with self.assertRaises(mail.MailError):
+            self.run_tool("save_draft", to="buyer@example.com", subject="Re: Fixture", body=LINKS_BODY,
+                          format="links", from_address="contact@example.net")
+
+    def test_draft_content_survives_line_ending_changes_and_rejects_other_layouts(self):
+        files = mail.decode_attachments(wire_items(("a.pdf", b"%PDF")))
+        for attachments in ((), files):
+            with self.subTest(attachments=bool(attachments)):
+                wire = mail.compose_draft(None, "buyer@example.com", "Offer", LINKS_BODY, attachments=attachments,
+                                          body_format="links")[0]
+                expected = mail.draft_content(wire)
+                self.assertIsNotNone(expected)
+                self.assertEqual(mail.draft_content(wire.replace(b"\r\n", b"\n")), expected)
+                self.assertEqual(mail.draft_content(wire.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")), expected)
+                plain = mail.compose_draft(None, "buyer@example.com", "Offer", LINKS_BODY, attachments=attachments)[0]
+                self.assertNotEqual(mail.draft_content(plain), expected)
+                self.assertIsNone(mail.draft_content(wire.replace(b"text/html", b"text/enriched")))
+                self.assertIsNone(mail.draft_content(wire.replace(b"text/plain", b"text/html")))
+                self.assertNotEqual(mail.draft_content(wire.replace(b"offer?a=3D1", b"offer?a=3D2")), expected)
+
+    def test_too_large_links_draft_is_refused_before_append(self):
+        body = "😀" * (mail.TEXT_LIMIT - 40) + "[x](https://example.com)"
+        with self.assertRaisesRegex(mail.MailError, "too large"):
+            self.save(body, format="links")
+        self.imap.append.assert_not_called()
+        # The same text is accepted as a plain draft, and the largest ASCII links body fits.
+        self.assertEqual(self.save(body)[0]["status"], "saved")
+        body = ("&" * 100 + "\n") * (mail.TEXT_LIMIT // 101 - 1) + "[x](https://example.com)"
+        _, payload = self.save(body, format="links")
+        self.assertLess(len(payload), mail.MAIL_BYTES)
+        self.assertIsNotNone(mail.draft_content(payload))
+
+    def test_schema_offers_format_on_draft_writes_for_every_mailbox(self):
+        for key in MAILBOXES:
+            with self.subTest(key=key), patch.object(mail, "MAILBOX", MAILBOXES[key]):
+                tools = {spec["name"]: spec for spec in mail.mcp_request({"method": "tools/list"})["tools"]}
+                for name, spec in tools.items():
+                    properties = spec["inputSchema"]["properties"]
+                    self.assertEqual("format" in properties, name in mail.DRAFT_WRITES)
+                    if name in mail.DRAFT_WRITES:
+                        self.assertEqual(properties["format"]["enum"], ["plain", "links"])
+                        self.assertNotIn("format", spec["inputSchema"]["required"])
+
+
+class UpdateLinksDraftTests(unittest.TestCase):
+    """update_draft writes and verifies links drafts and never drops formatting silently."""
+
+    REF = UpdateDraftTests.REF
+    ARGS = {"to": "buyer@example.com", "subject": "Fixture", "body": LINKS_BODY}
+    server, drafts = UpdateDraftTests.server, UpdateDraftTests.drafts
+    changes, assert_untouched = UpdateDraftTests.changes, UpdateDraftTests.assert_untouched
+    revision = UpdateDraftAttachmentTests.revision
+
+    def update(self, **args):
+        return mail.dispatch({"name": "update_draft", "arguments": {"draft": self.REF, **self.ARGS, **args}},
+                             self.connect)
+
+    def links_draft(self, *files, body=LINKS_BODY):
+        attachments = mail.decode_attachments(wire_items(*files))
+        return mail.compose_draft(None, "buyer@example.com", "Fixture", body, attachments=attachments,
+                                  body_format="links")[0]
+
+    def test_plain_to_links_and_back(self):
+        server = self.server()
+        updated = self.update(format="links")
+        self.assertEqual(updated["status"], "updated")
+        raw = self.revision(server)
+        self.assertEqual(parse(raw).get_content_type(), "multipart/alternative")
+        self.assertIn('<a href="https://example.com/offer?a=1&amp;b=2">', html_of(raw))
+        self.assertEqual(self.update(draft=updated["draft"], format="links")["status"], "unchanged")
+
+        # Back to plain only on request: omitting format would drop the links silently.
+        with self.assertRaisesRegex(mail.MailError, 'format "links"'):
+            self.update(draft=updated["draft"])
+        self.assertEqual(list(self.drafts(server)), [100])
+        plain = self.update(draft=updated["draft"], format="plain")
+        self.assertEqual(plain["status"], "updated")
+        self.assertEqual(parse(self.revision(server)).get_content_type(), "text/plain")
+        # A plain draft is still revised without a format, as before.
+        self.assertEqual(self.update(draft=plain["draft"], body="Plain again")["status"], "updated")
+
+    def test_formatted_drafts_are_not_revised_without_a_format(self):
+        for name, raw in (("links", self.links_draft()), ("links with files", self.links_draft(("a.pdf", b"%PDF"))),
+                          ("mail client", client_draft()),
+                          ("html only", draft_bytes().replace(b"text/plain", b"text/html"))):
+            for args in ({}, {"attachments": []}, {"keep_attachments": False}):
+                with self.subTest(name=name, args=args):
+                    server = self.server(raw=raw)
+                    with self.assertRaisesRegex(mail.MailError, "formatted"):
+                        self.update(**args)
+                    self.assert_untouched(server)
+                    self.assertFalse(self.changes(server))
+
+    def test_links_revision_keeps_files_and_verifies_both_versions(self):
+        server = self.server(raw=self.links_draft(("offer.pdf", b"%PDF one")))
+        updated = self.update(format="links", body=LINKS_BODY + "\nP.S. [Terms](https://example.com/terms)")
+        self.assertEqual(updated["status"], "updated")
+        raw = self.revision(server)
+        self.assertEqual(files_of(raw), [("offer.pdf", "application/pdf", b"%PDF one")])
+        body, _ = parse(raw).iter_parts()
+        self.assertEqual(body.get_content_type(), "multipart/alternative")
+        self.assertIn('<div>P.S. <a href="https://example.com/terms">Terms</a></div>', html_of(raw))
+        self.assertEqual(self.update(draft=updated["draft"], format="links",
+                                     body=LINKS_BODY + "\nP.S. [Terms](https://example.com/terms)")["status"],
+                         "unchanged")
+
+        # A stored revision whose HTML differs is not trusted, so the old draft stays.
+        for attachments in ((), (("offer.pdf", b"%PDF one"),)):
+            with self.subTest(attachments=bool(attachments)):
+                server = self.server(raw=self.links_draft(*attachments))
+                server.after_append = lambda imap: imap.folders['"Drafts"'][100].update(
+                    raw=imap.folders['"Drafts"'][100]["raw"].replace(b"/offer?", b"/other?", 1).replace(
+                        b'href=3D"https://example.com/offer', b'href=3D"https://evil.example/offer'))
+                with self.assertRaisesRegex(mail.MailError, "did not confirm"):
+                    self.update(format="links", body="New [link](https://example.com/offer?x)")
+                self.assertIn(42, self.drafts(server))
+                self.assertNotIn(rb"\Deleted", self.drafts(server)[42]["flags"])
+
+    def test_links_revision_keeps_alias_and_thread_rules(self):
+        original = (b"To: Example Net <contact@example.net>\r\nFrom: Example Net <contact@example.net>\r\n"
+                    b"Reply-To: Buyer <buyer@example.com>\r\nMessage-ID: <form@example.net>\r\n\r\n")
+        server = self.server(raw=draft_bytes(sender="contact@example.net", parent="<form@example.net>"))
+        server.folders["INBOX"][2] = FakeDraftsImap.message(original)
+        with self.assertRaisesRegex(mail.MailError, "From address"):
+            self.update(reply_to="example:10:2", format="links")
+        with self.assertRaisesRegex(mail.MailError, "reply address"):
+            self.update(reply_to="example:10:2", from_address="contact@example.net", to="other@example.com",
+                        format="links")
+        with self.assertRaisesRegex(mail.MailError, "Inbox reply reference"):
+            self.update(from_address="contact@example.net", format="links")
+        self.assert_untouched(server)
+        updated = self.update(reply_to="example:10:2", from_address="contact@example.net", format="links")
+        message = parse(self.revision(server))
+        self.assertEqual((updated["status"], message["From"], message["In-Reply-To"], message.get_content_type()),
+                         ("updated", "contact@example.net", "<form@example.net>", "multipart/alternative"))
+
+        server = self.server(raw=draft_bytes(parent="<form@example.net>"))
+        with self.assertRaisesRegex(mail.MailError, "same message"):
+            self.update(format="links")
+        self.assert_untouched(server)
+
+    def test_too_large_previous_draft_needs_a_format(self):
+        old = self.links_draft(("offer.pdf", b"%PDF one" * 100))
+        server = self.server(raw=old)
+        with patch.object(mail, "DRAFT_BYTES_LIMIT", len(old) - 1):
+            with self.assertRaisesRegex(mail.MailError, "too large to check its formatting"):
+                self.update(attachments=[])
+            self.assert_untouched(server)
+            self.assertEqual(self.update(attachments=[], format="plain")["status"], "updated")
