@@ -453,7 +453,11 @@ def serve_bytes(chunks, connect, pause=0.0):
 
 
 class FakeDraftsImap:
-    """A small stateful IMAP server for the fixed commands update_draft sends."""
+    """A small stateful IMAP server for the fixed commands update_draft sends.
+
+    UID commands sent while Trash is selected are recorded as "TRASH <command>",
+    so assertions about Drafts are not mixed up with the Trash copy's flags.
+    """
 
     def __init__(self, drafts=(), inbox=(), capabilities=b"IMAP4rev1 UIDPLUS MOVE", trash=True):
         self.folders = {"INBOX": dict(inbox), '"Drafts"': dict(drafts), '"Sent"': {}, '"Trash"': {}}
@@ -472,6 +476,9 @@ class FakeDraftsImap:
         self.fail_expunge = False
         self.expunge_keeps = False
         self.after_append = None
+        self.copy_validity = None
+        self.fail_trash_store = False
+        self.trash_keeps_draft = False
 
     @staticmethod
     def message(raw, *flags):
@@ -519,7 +526,8 @@ class FakeDraftsImap:
         raise AssertionError("A plain EXPUNGE would remove every deleted message in the folder.")
 
     def uid(self, command, *args):
-        self.calls.append((command, *args))
+        in_trash = self.selected == '"Trash"'
+        self.calls.append(("TRASH " + command if in_trash else command, *args))
         box = self.folders[self.selected]
         if command == "FETCH":
             uid, items = int(args[0]), args[1]
@@ -554,13 +562,18 @@ class FakeDraftsImap:
             item = box[uid]
             copied = self.store_new(folder, {"flags": set(item["flags"]), "raw": item["raw"]})
             if self.copyuid:
-                self.codes.setdefault("COPYUID", []).append(self.validity[folder] + b" %d %d" % (uid, copied))
+                validity = self.copy_validity or self.validity[folder]
+                self.codes.setdefault("COPYUID", []).append(validity + b" %d %d" % (uid, copied))
             return ("OK", [None])
         if command == "STORE":
             if self.readonly:
                 return ("NO", [b"Read-only"])
             uid, mode, flags = int(args[0]), args[1], args[2]
+            if in_trash and self.fail_trash_store:
+                return ("NO", [b"Temporary failure"])
             changed = set(mail.imaplib.ParseFlags(b"FLAGS " + flags))
+            if in_trash and self.trash_keeps_draft:
+                changed.discard(rb"\Draft")
             if uid in box:
                 box[uid]["flags"] = box[uid]["flags"] | changed if mode.startswith("+") else box[uid]["flags"] - changed
             return ("OK", [None])
@@ -634,15 +647,22 @@ class UpdateDraftTests(unittest.TestCase):
                          ("contact@example.org", "buyer@example.com", updated["message_id"]))
         self.assertEqual(message.get_content().replace("\r\n", "\n").strip(), "Revised text\nSecond line")
         self.assertEqual([item["raw"] for item in server.folders['"Trash"'].values()], [draft_bytes()])
+        self.assertEqual([item["flags"] for item in server.folders['"Trash"'].values()], [{rb"\Seen"}])
         names = [entry[0] for entry in server.calls]
-        self.assertLess(names.index("COPY"), names.index("APPEND"))
+        self.assertLess(names.index("COPY"), names.index("TRASH STORE"))
+        self.assertLess(names.index("TRASH FETCH"), names.index("APPEND"))
         self.assertLess(names.index("APPEND"), names.index("STORE"))
+        self.assertEqual([entry for entry in server.calls if entry[0] == "TRASH STORE"], [
+            ("TRASH STORE", "100", "-FLAGS.SILENT", rb"(\Draft)"),
+            ("TRASH STORE", "100", "+FLAGS.SILENT", rb"(\Seen)"),
+        ])
+        self.assertIn(("SELECT", '"Trash"', False), server.calls)
         self.assertEqual([entry for entry in server.calls if entry[0] == "COPY"], [("COPY", "42", '"Trash"')])
         self.assertEqual([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")], [
             ("STORE", "42", "+FLAGS.SILENT", rb"(\Deleted)"),
             ("EXPUNGE", "42"),
         ])
-        self.assertTrue(all(entry[1] == '"Drafts"' for entry in server.calls if entry[0] in ("SELECT", "APPEND")))
+        self.assertTrue(all(entry[1] == '"Drafts"' for entry in server.calls if entry[0] == "APPEND"))
 
         again = self.update(draft=updated["draft"])
         self.assertEqual(again["status"], "unchanged")
@@ -756,6 +776,33 @@ class UpdateDraftTests(unittest.TestCase):
         self.assertIn("Check Drafts and Sent", saved["note"])
         self.assertEqual(list(self.drafts(server)), [100])
         self.assertFalse([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")])
+
+    def test_trash_copy_is_an_unflagged_read_backup_so_clients_do_not_show_it_as_a_draft(self):
+        # Issue #3: Mailspring threads Trash copies into the conversation and lists
+        # every message with \Draft as a draft, so each revision left a stale one.
+        server = self.server(rb"\Draft", rb"$Custom")
+        first = self.update()
+        second = self.update(draft=first["draft"], body="Third text")
+        self.assertEqual(second["status"], "updated")
+        self.assertEqual(list(self.drafts(server)), [101])
+        trash = server.folders['"Trash"']
+        self.assertEqual(len(trash), 2)
+        self.assertEqual([item["flags"] for item in trash.values()], [{rb"\Seen", rb"$Custom"}, {rb"\Seen"}])
+        drafts = [uid for folder in server.folders.values() for uid, item in folder.items()
+                  if rb"\Draft" in item["flags"]]
+        self.assertEqual(drafts, [101])
+
+    def test_trash_copy_that_cannot_be_unflagged_leaves_the_draft_in_place(self):
+        for option, value in (("fail_trash_store", True), ("trash_keeps_draft", True), ("copy_validity", b"21")):
+            with self.subTest(option=option):
+                server = self.server()
+                setattr(server, option, value)
+                with self.assertRaisesRegex(mail.MailError, "could not be marked as not a draft"):
+                    self.update()
+                self.assert_untouched(server)
+                self.assertFalse([entry for entry in server.calls if entry[0] in ("APPEND", "STORE")])
+                if option == "copy_validity":  # A UID from another Trash generation is never touched.
+                    self.assertFalse([entry for entry in server.calls if entry[0] == "TRASH STORE"])
 
     def test_missing_trash_or_failed_copy_refuses_before_any_change(self):
         for option in ("trash", "fail_copy", "copyuid"):

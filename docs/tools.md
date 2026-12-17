@@ -62,8 +62,9 @@ or from before the server renumbered a folder, is refused.
 
 ## `update_draft` results
 
-- `updated`: the revision is saved and the old version removed (a copy is in
-  Trash).
+- `updated`: the revision is saved and the old version removed. A copy is in
+  Trash, marked read and without the Draft flag, so mail clients do not show
+  it as a draft.
 - `unchanged`: the draft already had this content.
 - `saved_previous_kept`: the old draft changed during the call, so both
   versions stay.

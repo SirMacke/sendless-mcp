@@ -1171,12 +1171,32 @@ def response_code(imap, name):
 
 
 def copy_draft_to_trash(imap, uid, trash):
-    """The only IMAP COPY path: keep the replaced draft in Trash before removing it."""
+    r"""The only IMAP COPY path: keep the replaced draft in Trash before removing it.
+
+    COPY keeps the flags, so the copy would still be an unread \Draft with the
+    same In-Reply-To and References. Mail clients that thread across folders,
+    such as Mailspring, then show it as a second draft in the conversation and
+    in their Drafts list. The copy is marked read and not a draft, using the
+    UID the server reported, so it stays in Trash only as a backup.
+    """
     response_code(imap, "COPYUID")  # Discard any stale response code.
     result(imap.uid("COPY", uid, trash))
     code = response_code(imap, "COPYUID")
     if len(code) != 3 or code[1] != uid.encode("ascii") or not all(value.isdigit() for value in (code[0], code[2])):
         raise MailError("The IMAP server did not confirm the Trash copy.")
+    failed = MailError("The previous draft was copied to Trash, but its copy could not be marked as not a draft. "
+                       "The draft was left in place.")
+    try:
+        if select_folder(imap, trash, readonly=False) != code[0].decode("ascii"):
+            raise failed
+        copied = code[2].decode("ascii")
+        result(imap.uid("STORE", copied, "-FLAGS.SILENT", rb"(\Draft)"))
+        result(imap.uid("STORE", copied, "+FLAGS.SILENT", rb"(\Seen)"))
+        state = draft_state(imap, copied)
+    except MailError:
+        raise failed from None
+    if state is None or rb"\draft" in state[0]:
+        raise failed
 
 
 def clear_deleted(imap, uid):

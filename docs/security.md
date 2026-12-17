@@ -19,7 +19,9 @@
   stops working and `update_draft` refuses, so the agent must search Drafts
   again and read your version first.
 - **Trash is the only undo** for a replaced draft. Check your provider's Trash
-  retention.
+  retention. The copy keeps the reply headers, so clients that thread across
+  folders still file it under the conversation: Mailspring hides it in the
+  open conversation but counts it in the thread list's message count.
 - **One call at a time.** Each mailbox's broker serves one connection at a
   time, with a 35-second client timeout (180 seconds for draft writes). That
   serialization is what makes repeated identical saves deduplicate. A request
