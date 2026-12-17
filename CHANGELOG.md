@@ -3,6 +3,24 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 1.7.1 - 2026-12-17
+
+### Fixed
+
+- `update_draft` no longer leaves stale drafts in mail clients
+  ([#3](https://github.com/SirMacke/sendless-mcp/issues/3)). `UID COPY` keeps
+  flags, so each Trash backup was still an unread `\Draft` with the reply's
+  `In-Reply-To` and `References`. Mailspring threads Trash copies into the
+  conversation and lists every `\Draft` message as a draft, so one draft
+  revised twice showed as three. The broker now selects Trash, checks its
+  UIDVALIDITY against `COPYUID` and the copy's size against the draft's,
+  removes `\Draft` from that one UID and reads the flags back, then sets
+  `\Seen`, all before saving the revision. If the server does not allow it,
+  the revision still goes ahead as in 1.7.0 and the result carries a `note`.
+- The backup is otherwise unchanged and still in Trash. Mailspring hides it in
+  the open conversation but still counts it in the thread list's message
+  count.
+
 ## 1.7.0 - 2026-12-17
 
 ### Added

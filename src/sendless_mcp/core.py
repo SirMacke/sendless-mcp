@@ -1170,13 +1170,45 @@ def response_code(imap, name):
     return values[-1].split() if values else []
 
 
-def copy_draft_to_trash(imap, uid, trash):
-    """The only IMAP COPY path: keep the replaced draft in Trash before removing it."""
+TRASH_COPY_NOTE = ("The copy of the previous version in Trash could not be unmarked as a draft, "
+                   "so some mail clients may still show it as a draft.")
+
+
+def copy_draft_to_trash(imap, uid, trash, size):
+    r"""The only IMAP COPY path: keep the replaced draft in Trash before removing it.
+
+    COPY keeps the flags, so the copy would still be an unread \Draft with the
+    same In-Reply-To and References. Mail clients that thread across folders,
+    such as Mailspring, then show it as a second draft in the conversation and
+    in their Drafts list. The copy is unmarked as a draft and marked read,
+    using the UID the server reported, so it stays in Trash only as a backup.
+    Returns whether that worked. If not, the backup still exists and the
+    revision goes ahead, as before this step existed.
+    """
     response_code(imap, "COPYUID")  # Discard any stale response code.
     result(imap.uid("COPY", uid, trash))
     code = response_code(imap, "COPYUID")
     if len(code) != 3 or code[1] != uid.encode("ascii") or not all(value.isdigit() for value in (code[0], code[2])):
         raise MailError("The IMAP server did not confirm the Trash copy.")
+    copied = code[2].decode("ascii")
+    try:
+        # Only a UID from the Trash generation the server just reported, and only that one message.
+        if select_folder(imap, trash, readonly=False) != code[0].decode("ascii"):
+            return False
+        state = draft_state(imap, copied)
+        if state is None or state[1] != size:
+            return False
+        result(imap.uid("STORE", copied, "-FLAGS.SILENT", rb"(\Draft)"))
+        state = draft_state(imap, copied)
+        if state is None or rb"\draft" in state[0]:
+            return False
+    except Exception:
+        return False
+    try:
+        imap.uid("STORE", copied, "+FLAGS.SILENT", rb"(\Seen)")  # Cosmetic: the copy no longer counts as unread.
+    except Exception:
+        pass
+    return True
 
 
 def clear_deleted(imap, uid):
@@ -1275,7 +1307,7 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
             raise MailError("Another draft already uses this revision's Message-ID with different content. "
                             "Read Drafts again and revise that draft instead.")
         reuse.append(other)
-    copy_draft_to_trash(imap, uid, trash)
+    unmarked = copy_draft_to_trash(imap, uid, trash, before[1])
     if not reuse:
         response_code(imap, "APPENDUID")  # Discard any stale response code.
         result(imap.append(drafts, r"(\Draft)", None, wire))
@@ -1294,13 +1326,17 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
                               "message_id": message_id, "from": sender}, files)
     outcome = remove_replaced_draft(imap, uid, before)
     if outcome == "changed":
-        return {**entry, "status": "saved_previous_kept", "previous": draft,
-                "note": "The previous draft changed during the revision, so both versions are in Drafts."}
-    if outcome == "missing":
-        return {**entry, "status": "saved_previous_missing", "previous": draft,
-                "note": "The revision is saved. The previous draft left Drafts during the call, "
-                        "for example because a mail client saved or sent it. Check Drafts and Sent."}
-    return {**entry, "status": "updated", "replaced": draft}
+        entry = {**entry, "status": "saved_previous_kept", "previous": draft,
+                 "note": "The previous draft changed during the revision, so both versions are in Drafts."}
+    elif outcome == "missing":
+        entry = {**entry, "status": "saved_previous_missing", "previous": draft,
+                 "note": "The revision is saved. The previous draft left Drafts during the call, "
+                         "for example because a mail client saved or sent it. Check Drafts and Sent."}
+    else:
+        entry = {**entry, "status": "updated", "replaced": draft}
+    if not unmarked:
+        entry["note"] = " ".join(filter(None, (entry.get("note"), TRASH_COPY_NOTE)))
+    return entry
 
 
 OPERATIONS = {
