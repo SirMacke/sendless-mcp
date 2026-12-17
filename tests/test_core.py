@@ -479,6 +479,8 @@ class FakeDraftsImap:
         self.copy_validity = None
         self.fail_trash_store = False
         self.trash_keeps_draft = False
+        self.fail_trash_seen = False
+        self.copy_size = None
 
     @staticmethod
     def message(raw, *flags):
@@ -536,7 +538,8 @@ class FakeDraftsImap:
             item = box[uid]
             if items == "(UID FLAGS RFC822.SIZE)":
                 flags = b" ".join(sorted(item["flags"]))
-                return ("OK", [b"1 (UID %d FLAGS (%s) RFC822.SIZE %d)" % (uid, flags, len(item["raw"]))])
+                size = self.copy_size if in_trash and self.copy_size else len(item["raw"])
+                return ("OK", [b"1 (UID %d FLAGS (%s) RFC822.SIZE %d)" % (uid, flags, size)])
             if "BODY.PEEK[]" in items:
                 raw = item["raw"]
                 return ("OK", [(b"1 (UID %d RFC822.SIZE %d BODY[]<0> {%d}" % (uid, len(raw), len(raw)), raw), b")"])
@@ -569,7 +572,7 @@ class FakeDraftsImap:
             if self.readonly:
                 return ("NO", [b"Read-only"])
             uid, mode, flags = int(args[0]), args[1], args[2]
-            if in_trash and self.fail_trash_store:
+            if in_trash and (self.fail_trash_store or (self.fail_trash_seen and b"Seen" in flags)):
                 return ("NO", [b"Temporary failure"])
             changed = set(mail.imaplib.ParseFlags(b"FLAGS " + flags))
             if in_trash and self.trash_keeps_draft:
@@ -626,7 +629,7 @@ class UpdateDraftTests(unittest.TestCase):
         return mail.compose_draft(None, **self.ARGS)[1]
 
     def changes(self, server):
-        return [entry for entry in server.calls if entry[0] in ("COPY", "APPEND", "STORE", "EXPUNGE")]
+        return [entry for entry in server.calls if entry[0] in ("COPY", "APPEND", "STORE", "EXPUNGE", "TRASH STORE")]
 
     def assert_untouched(self, server):
         self.assertEqual(list(self.drafts(server)), [42])
@@ -792,17 +795,37 @@ class UpdateDraftTests(unittest.TestCase):
                   if rb"\Draft" in item["flags"]]
         self.assertEqual(drafts, [101])
 
-    def test_trash_copy_that_cannot_be_unflagged_leaves_the_draft_in_place(self):
-        for option, value in (("fail_trash_store", True), ("trash_keeps_draft", True), ("copy_validity", b"21")):
+    def test_trash_copy_that_cannot_be_unflagged_still_revises_with_a_note(self):
+        # As in 1.7.0: the backup keeps its flags, and the agent is told why a client may show it.
+        for option, value in (("fail_trash_store", True), ("trash_keeps_draft", True), ("copy_validity", b"21"),
+                              ("copy_size", 1)):
             with self.subTest(option=option):
                 server = self.server()
                 setattr(server, option, value)
-                with self.assertRaisesRegex(mail.MailError, "could not be marked as not a draft"):
-                    self.update()
-                self.assert_untouched(server)
-                self.assertFalse([entry for entry in server.calls if entry[0] in ("APPEND", "STORE")])
-                if option == "copy_validity":  # A UID from another Trash generation is never touched.
+                updated = self.update()
+                self.assertEqual(updated["status"], "updated")
+                self.assertIn("could not be unmarked as a draft", updated["note"])
+                self.assertEqual(list(self.drafts(server)), [100])
+                self.assertEqual([item["raw"] for item in server.folders['"Trash"'].values()], [draft_bytes()])
+                if option in ("copy_validity", "copy_size"):  # Another message, or another Trash generation.
                     self.assertFalse([entry for entry in server.calls if entry[0] == "TRASH STORE"])
+                    self.assertEqual([item["flags"] for item in server.folders['"Trash"'].values()], [{rb"\Draft"}])
+
+    def test_trash_copy_note_is_added_to_other_outcomes(self):
+        server = self.server()
+        server.fail_trash_store = True
+        server.after_append = lambda imap: imap.folders['"Drafts"'].pop(42)
+        saved = self.update()
+        self.assertEqual(saved["status"], "saved_previous_missing")
+        self.assertIn("Check Drafts and Sent.", saved["note"])
+        self.assertTrue(saved["note"].endswith(mail.TRASH_COPY_NOTE))
+
+    def test_seen_is_cosmetic_and_does_not_block_the_unflagging(self):
+        server = self.server()
+        server.fail_trash_seen = True
+        updated = self.update()
+        self.assertNotIn("note", updated)
+        self.assertEqual([item["flags"] for item in server.folders['"Trash"'].values()], [set()])
 
     def test_missing_trash_or_failed_copy_refuses_before_any_change(self):
         for option in ("trash", "fail_copy", "copyuid"):

@@ -64,7 +64,8 @@ or from before the server renumbered a folder, is refused.
 
 - `updated`: the revision is saved and the old version removed. A copy is in
   Trash, marked read and without the Draft flag, so mail clients do not show
-  it as a draft.
+  it as a draft (Mailspring still counts it in the thread's message count). If
+  the server would not unmark it, the result has a `note` saying so.
 - `unchanged`: the draft already had this content.
 - `saved_previous_kept`: the old draft changed during the call, so both
   versions stay.

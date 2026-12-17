@@ -13,9 +13,10 @@ All notable changes are listed here. The project follows
   `In-Reply-To` and `References`. Mailspring threads Trash copies into the
   conversation and lists every `\Draft` message as a draft, so one draft
   revised twice showed as three. The broker now selects Trash, checks its
-  UIDVALIDITY against `COPYUID`, removes `\Draft` from the copy, sets `\Seen`,
-  and reads the flags back, all before saving the revision. If that fails,
-  the old draft stays in place and the call returns an error.
+  UIDVALIDITY against `COPYUID` and the copy's size against the draft's,
+  removes `\Draft` from that one UID and reads the flags back, then sets
+  `\Seen`, all before saving the revision. If the server does not allow it,
+  the revision still goes ahead as in 1.7.0 and the result carries a `note`.
 - The backup is otherwise unchanged and still in Trash. Mailspring hides it in
   the open conversation but still counts it in the thread list's message
   count.

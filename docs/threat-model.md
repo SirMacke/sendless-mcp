@@ -25,9 +25,10 @@ consequences. sendless-mcp limits what any sequence of tool calls can do:
   own systemd user and is the only process that holds the IMAP password. The
   agent's MCP client talks to it over a Unix socket.
 - **Safe draft revision.** `update_draft` copies the old version to Trash,
-  confirms the copy, and marks that copy read and not a draft. It then appends the revision and reads it back. Only after
-  that does it remove the old version, with `UID EXPUNGE` on that one UID. If
-  anything changed in between, both versions are kept.
+  confirms the copy, and unmarks that one copy as a draft. It then appends the
+  revision and reads it back. Only after that does it remove the old version,
+  with `UID EXPUNGE` on that one UID. If anything changed in between, both
+  versions are kept.
 - **Attachments from one folder only.** The client attaches files only from a
   private 0700 outbox folder. It refuses symlinks, hard links and hidden files.
 
