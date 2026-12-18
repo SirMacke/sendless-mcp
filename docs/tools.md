@@ -47,11 +47,21 @@ call passes `format`. Pass `"links"` to rebuild it from `body`, or `"plain"` to
 replace it with plain text. This keeps a revision from dropping the formatting
 silently. Plain drafts are revised without `format`, as before.
 
-## Reply aliases
+## From addresses
 
-When `reply_aliases` is configured, `save_draft` and `update_draft` also take a
-`from_address`. It can be used only on a reply to an Inbox message addressed
-solely to that alias, and only to the original's Reply-To or From address.
+When `from_aliases` or `reply_aliases` is configured, `save_draft` and
+`update_draft` also take a `from_address`: the mailbox address or one of its
+aliases. Any other address is refused with the list of valid ones.
+
+- A `from_aliases` address can be used on any draft, new or a reply.
+- A `reply_aliases` address can be used only on a reply to an Inbox message
+  addressed solely to that alias, and only to the original's Reply-To or From
+  address.
+
+`update_draft` keeps the draft's From unless the call passes a different
+`from_address`, and then only between the mailbox address and its
+`from_aliases`. Leaving `from_address` out never changes From, so revising an
+alias draft without it is refused. A reply alias draft keeps its alias.
 
 ## Message references
 

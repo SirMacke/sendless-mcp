@@ -20,7 +20,7 @@ id_prefix = "mcp"
 # command line, in message references and in the systemd instance name:
 # lowercase letters, digits and "-", starting with a letter.
 [mailboxes.work]
-# The mailbox address. Drafts use it as From unless a reply alias is chosen.
+# The mailbox address. Drafts use it as From unless from_address names an alias.
 address = "me@example.com"
 # IMAP over implicit TLS (IMAPS). STARTTLS and plain IMAP are not supported.
 imap_host = "imap.example.com"
@@ -31,6 +31,9 @@ username = "me@example.com"
 # Unix socket of this mailbox's broker; must match ListenStream= in the
 # socket unit. Default: /run/sendless-mcp-<key>.sock
 socket = "/run/sendless-mcp-work.sock"
+# Optional. Other From addresses that deliver to this mailbox and that any
+# draft may use, such as a shared address for new outgoing mail.
+from_aliases = ["orders@example.com"]
 # Optional. Other From addresses that deliver to this mailbox. A draft may use
 # one only when replying to an Inbox message addressed solely to that alias,
 # and only to the original's Reply-To or From address.

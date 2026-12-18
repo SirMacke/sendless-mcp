@@ -3,6 +3,25 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 1.8.0 - 2026-12-18
+
+### Added
+
+- Per-mailbox `from_aliases`: From addresses that any draft may use, new or a
+  reply, through `from_address` on `save_draft` and `update_draft`. Before, an
+  alias could be used only as a `reply_aliases` reply to mail addressed to it,
+  so a new message from a shared address such as a tenders alias had to be
+  saved from the mailbox address and changed by hand before sending.
+- `update_draft` can change From between the mailbox address and its
+  `from_aliases` when `from_address` names the new one. Leaving it out still
+  keeps From, so an alias draft is never moved back silently.
+
+### Changed
+
+- When a mailbox has aliases, the `from_address` enum also lists the mailbox
+  address, and an invalid `from_address` is refused with the valid addresses.
+- `reply_aliases` keep their rules. An address can be in one list, not both.
+
 ## 1.7.1 - 2026-12-17
 
 ### Fixed

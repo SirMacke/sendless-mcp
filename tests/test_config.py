@@ -43,12 +43,14 @@ class ParseTests(unittest.TestCase):
                 "address": "sales@example.com", "imap_host": "mail.example.com", "imap_port": 1993,
                 "username": "agent-login", "socket": "/run/mail/sales.sock",
                 "reply_aliases": ["orders@example.net", "support@example.com"],
+                "from_aliases": ["tenders@example.com"],
             }},
         })
         mailbox = parsed.mailbox("sales-2")
         self.assertEqual((mailbox.imap_port, mailbox.username, mailbox.socket),
                          (1993, "agent-login", "/run/mail/sales.sock"))
         self.assertEqual(mailbox.reply_aliases, ("orders@example.net", "support@example.com"))
+        self.assertEqual(mailbox.from_aliases, ("tenders@example.com",))
         self.assertEqual(parsed.outbox_path(), Path("/srv/agent/outbox"))
 
     def test_refuses_invalid_documents(self):
@@ -73,6 +75,8 @@ class ParseTests(unittest.TestCase):
             cases[f"absolute path {socket!r}"] = with_mailbox(socket=socket)
         for aliases in ("a@example.com", ["me@example.com"], ["a@example.com", "a@example.com"], ["A <a@example.com>"]):
             cases[f"reply_aliases {aliases!r}"] = with_mailbox(reply_aliases=aliases)
+            cases[f"from_aliases {aliases!r}"] = with_mailbox(from_aliases=aliases)
+        cases["not both"] = with_mailbox(reply_aliases=["a@example.com"], from_aliases=["a@example.com"])
         for outbox in ("mail-outbox", "~other/outbox", "", 1):
             cases[f"outbox {outbox!r}"] = {**MINIMAL, "outbox": outbox}
         for prefix in ("", "UPPER", "a b", "a" * 33, "-x"):
@@ -223,11 +227,19 @@ class UseTests(unittest.TestCase):
         tools = core.tool_specs()
         for name in core.DRAFT_WRITES:
             self.assertEqual(tools[name]["inputSchema"]["properties"]["from_address"]["enum"],
-                             ["orders@example.net"])
+                             ["me@example.com", "orders@example.net"])
         self.assertIn("/srv/outbox/", tools["save_draft"]["inputSchema"]["properties"]["attachments"]["description"])
         self.assertEqual(core.mcp_request({"method": "initialize"})["serverInfo"]["name"], "work-mail")
         core.use(parsed, "work", client=False)
         self.assertIsNone(core.OUTBOX)
+
+    def test_from_aliases_alone_offer_from_address(self):
+        core.use(config.parse(with_mailbox(from_aliases=["tenders@example.com"])), client=False)
+        sender = core.tool_specs()["save_draft"]["inputSchema"]["properties"]["from_address"]
+        self.assertEqual(sender["enum"], ["me@example.com", "tenders@example.com"])
+        self.assertIn("tenders@example.com can be used on any draft", sender["description"])
+        core.validate("save_draft", {"to": "a@example.com", "subject": "s", "body": "b",
+                                     "from_address": "tenders@example.com"})
 
     def test_mailbox_without_aliases_refuses_from_address(self):
         core.use(config.parse(MINIMAL), client=False)
