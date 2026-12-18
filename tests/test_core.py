@@ -17,7 +17,7 @@ import sendless_mcp
 from sendless_mcp import config
 from sendless_mcp import core as mail
 
-# Three fixture mailboxes: one with reply aliases, two without.
+# Three fixture mailboxes: one with reply and from aliases, two without.
 FIXTURE = config.parse({
     "outbox": "/nonexistent/mail-outbox",
     "mailboxes": {
@@ -25,6 +25,7 @@ FIXTURE = config.parse({
             "address": "contact@example.org",
             "imap_host": "imap.example.org",
             "reply_aliases": ["contact@example.net", "info@example.com", "team@example.org"],
+            "from_aliases": ["sales@example.org", "tenders@example.com"],
         },
         "alpha": {"address": "admin@alpha.example", "imap_host": "imap.example.org"},
         "beta": {"address": "admin@beta.example", "imap_host": "imap.example.org"},
@@ -205,6 +206,38 @@ class MailBoundaryTests(unittest.TestCase):
                 self.run_tool("save_draft", to=recipient, subject="Re: Fixture", body="Reply text",
                               from_address="contact@example.net", reply_to="example:10:2")
         self.imap.append.assert_not_called()
+
+    def test_from_alias_draft_needs_no_reply(self):
+        self.imap.list.return_value = ("OK", [b'(\\HasNoChildren \\Drafts) "/" "Drafts"'])
+        self.imap.uid.return_value = ("OK", [b""])
+        self.imap.append.return_value = ("OK", [b"saved"])
+        for sender in ("tenders@example.com", "contact@example.org"):
+            with self.subTest(sender=sender):
+                saved = self.run_tool("save_draft", to="supplier@example.com", subject="Quote request",
+                                      body="Hello", from_address=sender)
+                message = BytesParser(policy=policy.default).parsebytes(self.imap.append.call_args.args[3])
+                self.assertEqual((message["From"], saved["from"]), (sender, sender))
+                self.assertTrue(saved["message_id"].endswith("@" + sender.split("@")[1] + ">"))
+
+    def test_from_alias_reply_skips_reply_alias_rules(self):
+        raw = (b"To: contact@example.org, other@example.com\r\nCc: extra@example.com\r\n"
+               b"From: buyer@example.com\r\nMessage-ID: <thread@example.com>\r\n\r\n")
+        self.imap.list.return_value = ("OK", [b'(\\HasNoChildren \\Drafts) "/" "Drafts"'])
+        self.imap.uid.side_effect = [("OK", [(b"1 (UID 2 BODY[HEADER] {120}", raw)]), ("OK", [b""])]
+        self.imap.append.return_value = ("OK", [b"saved"])
+        self.run_tool("save_draft", to="someone@example.com", subject="Re: Fixture", body="Reply text",
+                      from_address="sales@example.org", reply_to="example:10:2")
+        message = BytesParser(policy=policy.default).parsebytes(self.imap.append.call_args.args[3])
+        self.assertEqual((message["From"], message["In-Reply-To"]), ("sales@example.org", "<thread@example.com>"))
+
+    def test_unknown_from_address_names_the_choices(self):
+        args = {"to": "buyer@example.com", "subject": "Fixture", "body": "Text"}
+        with self.assertRaisesRegex(mail.MailError, "Use one of: contact@example.org, sales@example.org, "
+                                    "tenders@example.com, contact@example.net"):
+            self.run_tool("save_draft", **args, from_address="anbud@example.com")
+        with self.assertRaisesRegex(mail.MailError, "reply alias"):
+            self.run_tool("save_draft", **args, from_address="contact@example.net")
+        self.connect.assert_not_called()
 
     def test_alias_option_requires_configured_alias_and_inbox_reference(self):
         args = {"to": "buyer@example.com", "subject": "Fixture", "body": "Reply text"}
@@ -697,6 +730,34 @@ class UpdateDraftTests(unittest.TestCase):
         server = self.server(raw=draft_bytes(parent="<form@example.net>"))
         with self.assertRaisesRegex(mail.MailError, "same message"):
             self.update()
+        self.assert_untouched(server)
+
+    def test_revision_moves_between_address_and_from_aliases_only_when_asked(self):
+        server = self.server()
+        updated = self.update(from_address="tenders@example.com")
+        self.assertEqual((updated["status"], updated["from"]), ("updated", "tenders@example.com"))
+        message = BytesParser(policy=policy.default).parsebytes(self.drafts(server)[100]["raw"])
+        self.assertEqual(message["From"], "tenders@example.com")
+
+        # Omitting from_address never changes From: it would silently move the draft back.
+        server = self.server(raw=draft_bytes(sender="tenders@example.com"))
+        with self.assertRaisesRegex(mail.MailError, "From address"):
+            self.update()
+        self.assert_untouched(server)
+        self.assertEqual(self.update(from_address="sales@example.org")["from"], "sales@example.org")
+        server = self.server(raw=draft_bytes(sender="tenders@example.com"))
+        self.assertEqual(self.update(from_address="contact@example.org")["from"], "contact@example.org")
+
+    def test_reply_alias_draft_keeps_its_from(self):
+        server = self.server(raw=draft_bytes(sender="contact@example.net"))
+        for sender in ("contact@example.org", "sales@example.org"):
+            with self.subTest(sender=sender), self.assertRaisesRegex(mail.MailError, "From address"):
+                self.update(from_address=sender)
+        self.assert_untouched(server)
+
+        server = self.server(raw=draft_bytes(sender="someone@other.example"))
+        with self.assertRaisesRegex(mail.MailError, "From address"):
+            self.update(from_address="sales@example.org")
         self.assert_untouched(server)
 
     def test_non_draft_or_deleted_target_is_refused(self):
@@ -1792,7 +1853,7 @@ class UpdateLinksDraftTests(unittest.TestCase):
         with self.assertRaisesRegex(mail.MailError, "reply address"):
             self.update(reply_to="example:10:2", from_address="contact@example.net", to="other@example.com",
                         format="links")
-        with self.assertRaisesRegex(mail.MailError, "Inbox reply reference"):
+        with self.assertRaisesRegex(mail.MailError, "reply alias"):
             self.update(from_address="contact@example.net", format="links")
         self.assert_untouched(server)
         updated = self.update(reply_to="example:10:2", from_address="contact@example.net", format="links")

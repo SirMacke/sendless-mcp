@@ -26,7 +26,7 @@ LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 HOSTNAME = re.compile(rf"(?=.{{1,253}}$){LABEL}(?:\.{LABEL})*")
 SOCKET_PATH = re.compile(r"/[A-Za-z0-9._/-]{1,100}")
 TOP_KEYS = {"outbox", "id_prefix", "mailboxes"}
-MAILBOX_KEYS = {"address", "imap_host", "imap_port", "username", "socket", "reply_aliases"}
+MAILBOX_KEYS = {"address", "imap_host", "imap_port", "username", "socket", "reply_aliases", "from_aliases"}
 DEFAULT_OUTBOX = "~/mail-outbox"
 DEFAULT_ID_PREFIX = "mcp"
 
@@ -43,6 +43,7 @@ class Mailbox(NamedTuple):
     username: str = ""
     socket: str = ""
     reply_aliases: tuple = ()
+    from_aliases: tuple = ()
 
     @property
     def domain(self):
@@ -113,15 +114,24 @@ def parse_mailbox(key, table):
     socket = table.get("socket", f"/run/sendless-mcp-{key}.sock")
     if not isinstance(socket, str) or not SOCKET_PATH.fullmatch(socket) or "/../" in socket + "/":
         raise ConfigError(f"{where}.socket must be an absolute path.")
-    aliases = table.get("reply_aliases", [])
+    reply_aliases = alias_list(table, "reply_aliases", where, address)
+    from_aliases = alias_list(table, "from_aliases", where, address)
+    if set(reply_aliases) & set(from_aliases):
+        raise ConfigError(f"{where}: an address can be in reply_aliases or from_aliases, not both.")
+    return Mailbox(key, address, host, port, username, socket, reply_aliases, from_aliases)
+
+
+def alias_list(table, name, where, address):
+    """The checked addresses of one alias list, in config order."""
+    aliases = table.get(name, [])
     if not isinstance(aliases, list) or len(aliases) > 50:
-        raise ConfigError(f"{where}.reply_aliases must be a list of at most 50 addresses.")
+        raise ConfigError(f"{where}.{name} must be a list of at most 50 addresses.")
     for alias in aliases:
         if not plain_address(alias):
-            raise ConfigError(f"{where}.reply_aliases must hold plain email addresses.")
+            raise ConfigError(f"{where}.{name} must hold plain email addresses.")
     if len(set(aliases)) != len(aliases) or address in aliases:
-        raise ConfigError(f"{where}.reply_aliases must be distinct and differ from address.")
-    return Mailbox(key, address, host, port, username, socket, tuple(aliases))
+        raise ConfigError(f"{where}.{name} must be distinct and differ from address.")
+    return tuple(aliases)
 
 
 def parse(data):

@@ -48,7 +48,8 @@ Mailbox keys:
 | `imap_port` | `993` | IMAP port. |
 | `username` | `address` | IMAP login, if it differs from the address. |
 | `socket` | `/run/sendless-mcp-<key>.sock` | The broker's Unix socket. Must match `ListenStream=` in the socket unit. Each mailbox needs its own. |
-| `reply_aliases` | `[]` | Up to 50 other From addresses that deliver to this mailbox. See [Tools](tools.md#reply-aliases). |
+| `from_aliases` | `[]` | Up to 50 other From addresses that deliver to this mailbox and that any draft may use. See [Tools](tools.md#from-addresses). |
+| `reply_aliases` | `[]` | Up to 50 other From addresses that deliver to this mailbox, for replies to mail addressed to them only. An address can be in one list, not both. See [Tools](tools.md#from-addresses). |
 
 Each mailbox's IMAP password goes in a separate root-only file,
 `/etc/sendless-mcp/<key>/imap-password`, holding only the password on one

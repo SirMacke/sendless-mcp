@@ -136,11 +136,17 @@ SEARCH_SCOPES = {"search_sent": "sent", "search_drafts": "drafts"}
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 30}
 
 
+def sender_addresses():
+    """Every From address a draft of this mailbox may name: its own, then its aliases."""
+    return (MAILBOX.address, *MAILBOX.from_aliases, *MAILBOX.reply_aliases)
+
+
 def tool_specs():
     """The tools of the configured mailbox, keyed by name.
 
-    Built per call from MAILBOX and OUTBOX. A mailbox with reply_aliases gets
-    an optional from_address on its draft writes; other mailboxes do not.
+    Built per call from MAILBOX and OUTBOX. A mailbox with from_aliases or
+    reply_aliases gets an optional from_address on its draft writes; other
+    mailboxes do not.
     """
     draft_fields = {
         "to": {"type": "string", "description": "One explicit email address."},
@@ -170,12 +176,17 @@ def tool_specs():
         "description": "Keep the previous draft's attachments. Defaults to true only when "
                        "attachments is omitted.",
     }}
-    aliases = MAILBOX.reply_aliases if MAILBOX else ()
-    if aliases:
+    if MAILBOX and (MAILBOX.from_aliases or MAILBOX.reply_aliases):
+        description = f"The draft's From address. Omit it for {MAILBOX.address}."
+        if MAILBOX.from_aliases:
+            description += f" {', '.join(MAILBOX.from_aliases)} can be used on any draft."
+        if MAILBOX.reply_aliases:
+            description += (f" {', '.join(MAILBOX.reply_aliases)} only on a reply to an Inbox message "
+                            "addressed solely to it, to the original's Reply-To or From.")
         from_address = {
             "type": "string",
-            "enum": list(aliases),
-            "description": "Use a configured alias as From on a reply to an Inbox message addressed to it.",
+            "enum": list(sender_addresses()),
+            "description": description,
         }
         draft_fields = {**draft_fields, "from_address": from_address}
         update_fields = {**update_fields, "from_address": from_address}
@@ -192,7 +203,9 @@ def tool_specs():
              draft_fields, ("to", "subject", "body"), read_only=False),
         tool("update_draft", "Replace one unsent draft in this mailbox's Drafts folder with a revised "
              "version for its owner to review. Pass a Drafts reference and the complete revised "
-             "fields; repeat the original reply_to and sender so the thread and From stay the same. "
+             "fields; repeat the original reply_to and from_address so the thread and From stay the "
+             "same. A different from_address can change From only between this mailbox's address "
+             "and an alias that any draft may use. "
              "The previous version is copied to Trash and removed only after the revision is saved, "
              "and is kept if it changed meanwhile. Ask the owner to close the draft in their mail "
              "client first. This cannot send. "
@@ -487,10 +500,14 @@ def validate(name, args):
         raise MailError("Use a true or false flag value.")
     if name in DRAFT_WRITES:
         to, subject, body = (args[key] for key in ("to", "subject", "body"))
-        if "from_address" in args and (
-            args["from_address"] not in MAILBOX.reply_aliases or "reply_to" not in args
-        ):
-            raise MailError("An alias draft requires a registered From address and an Inbox reply reference.")
+        if "from_address" in args:
+            sender = args["from_address"]
+            if sender not in sender_addresses():
+                raise MailError("from_address is not a From address of this mailbox. "
+                                f"Use one of: {', '.join(sender_addresses())}.")
+            if sender in MAILBOX.reply_aliases and "reply_to" not in args:
+                raise MailError(f"{sender} is a reply alias: it can be used only with reply_to, on a reply "
+                                "to an Inbox message addressed solely to it.")
         if (
             not isinstance(to, str)
             or len(to) > 254
@@ -829,7 +846,7 @@ def draft_headers(imap, to, subject, body, reply_to=None, from_address=None, bod
         uid = select_message(imap, reply_to)
         _, raw = fetch_message(imap, uid, HEADERS)
         original = BytesParser(policy=policy.default).parsebytes(raw)
-        if from_address:
+        if from_address in MAILBOX.reply_aliases:
             copied = any(str(header).strip() for header in original.get_all("Cc", []))
             if not matches_single_address(original, "To", sender) or copied:
                 raise MailError("The original message must be addressed only to the selected alias.")
@@ -1270,7 +1287,16 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
     _, raw = fetch_message(imap, uid, "BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID IN-REPLY-TO CONTENT-TYPE)]")
     previous = BytesParser(policy=policy.default).parsebytes(raw)
     if not matches_single_address(previous, "From", sender):
-        raise MailError("A revision must keep the draft's From address. Pass the same from_address.")
+        # An explicit from_address may move a draft between the mailbox address and its
+        # from_aliases; omitting it never changes From. A reply alias draft keeps its From,
+        # since that alias was checked against the original message.
+        free = (MAILBOX.address, *MAILBOX.from_aliases)
+        if (
+            from_address is None
+            or sender not in free
+            or not any(matches_single_address(previous, "From", a) for a in free)
+        ):
+            raise MailError("A revision must keep the draft's From address. Pass the same from_address.")
     old_parent = MESSAGE_ID.findall(str(previous.get("In-Reply-To", "")))
     if old_parent != MESSAGE_ID.findall(str(mail.get("In-Reply-To", ""))):
         raise MailError("A revision must reply to the same message. Pass the original reply_to.")
