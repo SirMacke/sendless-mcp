@@ -79,6 +79,17 @@ for _ext, _type in {
 MIME_TOKEN = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}")
 TEXT_LIMIT = 30_000
 HEADER_VALUE_LIMIT = 1_200
+# The email package compares every line with the boundary of every open multipart. Ordinary mail nests about 5 deep.
+NESTING_LIMIT = 20
+# Characters that show nothing but can reorder or disguise the text around them: bidirectional controls,
+# zero-width characters, blank letters, variation selectors and hidden tags. Arabic, Persian and Indic spelling needs the zero-width (non-)joiners
+# U+200C and U+200D, so these are kept directly after a letter of such a script.
+HIDDEN = ("\u00ad\u034f\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0"
+          "\U000e0000-\U000e01ef")
+INVISIBLE = re.compile(f"[{HIDDEN}]|(?<![\u0620-\u08ff\u0900-\u0dff])[\u200c\u200d]")
+VISIBLE = re.compile(f"[^\\s{HIDDEN}\u200c\u200d]")
+# Put before the text of a file that is shown inside the message, so that it does not read as the sender's words.
+FILE_LABEL = "[Text of a file in this message:]\n"
 REF = re.compile(r"([1-9][0-9]{0,9}):([1-9][0-9]{0,9})")
 UID = re.compile(rb"\bUID ([0-9]+)\b", re.IGNORECASE)
 SIZE = re.compile(rb"\bRFC822\.SIZE ([0-9]+)\b")
@@ -86,6 +97,7 @@ MESSAGE_ID = re.compile(r"<[^<>\s@]+@[^<>\s@]+>")
 REPLY_HEADERS = "DELIVERED-TO REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES"
 HEADERS = f"BODY.PEEK[HEADER.FIELDS (FROM TO CC {REPLY_HEADERS})]"
 SEARCH_HEADERS = f"BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC {REPLY_HEADERS})]"
+ADDRESS_HEADERS = frozenset(("from", "sender", "to", "cc", "bcc", "reply-to", "delivered-to"))
 FOLDER_ROLES = {"sent": rb"\sent", "drafts": rb"\drafts"}
 # Trash is used only as update_draft's copy target, never as a reference scope.
 SPECIAL_USE = {**FOLDER_ROLES, "trash": rb"\trash"}
@@ -112,6 +124,94 @@ class DraftWirePolicy(policy.EmailPolicy):
 
 
 DRAFT_WIRE_POLICY = DraftWirePolicy(linesep="\r\n")
+
+
+class ReadMessage(EmailMessage):
+    """A message or part from strangers. A part more than NESTING_LIMIT deep is never split into parts."""
+
+    depth = 0
+
+    def attach(self, payload):
+        payload.depth = self.depth + 1
+        super().attach(payload)
+
+    @property
+    def too_deep(self):
+        return self.depth > NESTING_LIMIT
+
+    def get_content_type(self):
+        # The parser asks this to decide whether to split a part.
+        if self.too_deep:
+            return "application/octet-stream"
+        # The parsed header leaves out comments, which the inherited method keeps: "text/plain (comment)".
+        header = self["Content-Type"]
+        if header is None:
+            return super().get_content_type()
+        # It calls every type it cannot read text/plain, also "message/rfc822 name=x.eml", where a semicolon is missing.
+        stated = MIME_TOKEN.match(str(header).strip().lower())
+        return stated[0] if stated else header.content_type.lower()
+
+
+class ReadPolicy(policy.EmailPolicy):
+    """policy.default for mail from strangers: no header may raise or stall the broker.
+
+    The email package raises many exception types on malformed headers, and a
+    long header can take minutes, because parsing time grows with the square of
+    the length. Headers are cut to HEADER_VALUE_LIMIT before parsing, and one
+    that still fails is returned as text. Results are kept so that a MIME header
+    is parsed once, so make a new instance for each call.
+    """
+
+    message_factory = ReadMessage
+
+    def __init__(self):
+        super().__init__()
+        object.__setattr__(self, "parsed", {})  # Policies refuse plain attribute assignment.
+
+    def header_fetch_parse(self, name, value):
+        key = (name.lower(), value)
+        if key not in self.parsed:
+            self.parsed[key] = self.parse_header(name, value)
+        return self.parsed[key]
+
+    def parse_header(self, name, value):
+        if len(value) > HEADER_VALUE_LIMIT and name.lower() in ADDRESS_HEADERS:
+            # A cut inside a comment would hide the rest of the address: "a@example.com (long comment) .example.org".
+            value = without_comments(value)
+        value = cut_header(value)
+        try:
+            return super().header_fetch_parse(name, value)
+        except Exception:
+            if name.lower().startswith("content-"):
+                # Callers need the parsed type, so keep "text/plain" or "attachment" and drop the parameters.
+                token = re.match(r"\s*([\w.+-]+(?:/[\w.+-]+)?)", value, re.ASCII)
+                return super().header_fetch_parse(name, token[1] if token else "")
+            text = value.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+            return re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
+
+
+def without_comments(value):
+    """An address header without its comments and extra white space, which are no part of an address."""
+    kept, depth, quoted = [], 0, False
+    for token in re.findall(r'\\.|[^\\"()]+|.', value, re.DOTALL):
+        if token == '"' and not depth:
+            quoted = not quoted
+        elif token == "(" and not quoted:
+            depth += 1
+        elif token == ")" and not quoted and depth:
+            depth -= 1
+            continue
+        if not depth:
+            kept.append(token)
+    return re.sub(r"\s+", " ", "".join(kept))
+
+
+def cut_header(value):
+    """At most HEADER_VALUE_LIMIT characters, without the word the cut would split unless it is very long."""
+    if len(value) <= HEADER_VALUE_LIMIT:
+        return value
+    end = HEADER_VALUE_LIMIT - 200
+    return value[:end] + re.sub(r"\s\S*\Z", "", value[end:HEADER_VALUE_LIMIT])
 
 
 def tool(name, description, properties, required=(), read_only=True, destructive=False):
@@ -562,14 +662,15 @@ def describe(message, ref, scope="inbox"):
     entry = {"message": ref}
     truncated = []
     for field in fields:
-        original = str(message.get(field, ""))
+        original = INVISIBLE.sub("", str(message.get(field, "")))
+        raw = next((value for name, value in message.raw_items() if name.lower() == field.lower()), "")
         value = original[:HEADER_VALUE_LIMIT]
         value = value.encode("utf-8", errors="replace").decode("utf-8")
         # Keep a full page within the socket response limit, even for
         # headers with multibyte characters or JSON escape sequences.
         while len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > HEADER_VALUE_LIMIT:
             value = value[:len(value) // 2]
-        if value != original:
+        if value != original or len(raw) > HEADER_VALUE_LIMIT:
             truncated.append(field.lower())
         entry[field.lower()] = value
     if truncated:
@@ -599,12 +700,13 @@ def list_messages(imap, validity, criteria, limit, before, scope="inbox"):
         raise MailError("The IMAP server returned an invalid message list.")
     ids = sorted(ids, key=int)[-limit:]
     messages = {}
+    parser = BytesParser(policy=ReadPolicy())
     headers = HEADERS if scope == "inbox" else SEARCH_HEADERS
     for item in result(imap.uid("FETCH", b",".join(ids), f"(UID {headers})")):
         if isinstance(item, tuple) and (uid := UID.search(item[0])):
             ref = f"{validity}:{uid[1].decode('ascii')}"
             ref = f"{MAILBOX.key}:{scope}:{ref}" if scope != "inbox" else f"{MAILBOX.key}:{ref}"
-            messages[uid[1]] = describe(BytesParser(policy=policy.default).parsebytes(item[1]), ref, scope)
+            messages[uid[1]] = describe(parser.parsebytes(item[1]), ref, scope)
     return [messages[uid] for uid in reversed(ids) if uid in messages]
 
 
@@ -635,24 +737,78 @@ def fetch_message(imap, uid, fields):
     raise MailError("The message is no longer in the selected folder.")
 
 
+def part_text(part):
+    """The text of one part. A charset that is unknown or fails to decode is read as UTF-8."""
+    try:
+        text = part.get_content(errors="replace")
+    except (LookupError, ValueError):
+        text = (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
+    # Some charsets decode to lone surrogates, which the reply cannot carry.
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def shown_texts(part):
+    """The (content type, text) pairs that a mail client shows as the message, in order.
+
+    A multipart that could not be split into parts, or a part nested too deep,
+    gives (None, ""), so that read_message can report that text is missing.
+    """
+    if part.is_attachment():
+        return []
+    if part.too_deep:
+        return [(None, "")]
+    content_type = part.get_content_type()
+    if part.get_content_maintype() != "multipart":
+        if content_type not in ("text/plain", "text/html"):
+            return []
+        text = part_text(part)
+        return [(content_type, FILE_LABEL + text if part.get_filename() and VISIBLE.search(text) else text)]
+    if not part.is_multipart():
+        return [(None, "")]
+    children = part.get_payload()
+    if content_type == "multipart/related":
+        start = part.get_param("start")
+        return shown_texts(next((child for child in children if start and child["Content-ID"] == start), children[0]))
+    if content_type == "multipart/alternative":
+        versions = [texts for texts in map(shown_texts, children) if texts]
+        filled = [texts for texts in versions if any(VISIBLE.search(text) for _, text in texts)]
+        plain = [texts for texts in filled if all(kind == "text/plain" for kind, _ in texts)]
+        unread = [texts for texts in versions if any(kind is None for kind, _ in texts)]
+        return next(iter(plain or filled or unread or versions), [])
+    return [text for child in children for text in shown_texts(child)]
+
+
+def message_body(mail):
+    """(content type, body, whether every part of the structure could be read)."""
+    texts = shown_texts(mail)
+    kinds = [kind for kind, _ in texts]
+    # HTML if any of it is, so that the reader expects markup.
+    content_type = next((kind for kind in ("text/html", "text/plain") if kind in kinds), None)
+    filled = [text for _, text in texts if VISIBLE.search(text)] or [text for _, text in texts[:1]]
+    # Some mail clients name the message text itself, so the first text needs no label.
+    filled[:1] = [text.removeprefix(FILE_LABEL) for text in filled[:1]]
+    return content_type, "\n\n".join(filled), None not in kinds
+
+
 def read_message(imap, message):
     scope = reference_scope(message)
     uid = select_message(imap, message, scope)
     metadata, raw = fetch_message(imap, uid, f"RFC822.SIZE BODY.PEEK[]<0.{MAIL_BYTES}>")
-    mail = BytesParser(policy=policy.default).parsebytes(raw)
-    part = mail.get_body(preferencelist=("plain", "html"))
-    body = ""
-    if part is not None:
-        try:
-            body = part.get_content(errors="replace")
-        except (LookupError, UnicodeError):
-            body = (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
+    parser = BytesParser(policy=ReadPolicy())
+    try:
+        mail = parser.parsebytes(raw)
+        content_type, body, complete = message_body(mail)
+    except Exception:
+        # The headers can still be read.
+        mail = parser.parsebytes(raw, headersonly=True)
+        content_type, body, complete = None, "", False
     size = SIZE.search(metadata)
     entry = {
         **describe(mail, message, scope),
-        "content_type": part.get_content_type() if part is not None else None,
+        "content_type": content_type,
         "body": body[:TEXT_LIMIT],
-        "truncated": len(body) > TEXT_LIMIT or len(raw) >= MAIL_BYTES or (bool(size) and int(size[1]) > len(raw)),
+        "truncated": (not complete or len(body) > TEXT_LIMIT or len(raw) >= MAIL_BYTES
+                      or (bool(size) and int(size[1]) > len(raw))),
     }
     if scope == "drafts":
         matches = result(imap.uid("SEARCH", None, "UID", uid, "DRAFT"))
