@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -576,7 +577,10 @@ class FakeDraftsImap:
             if "BODY.PEEK[]" in items:
                 raw = item["raw"]
                 return ("OK", [(b"1 (UID %d RFC822.SIZE %d BODY[]<0> {%d}" % (uid, len(raw), len(raw)), raw), b")"])
-            header = item["raw"].split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+            # Like a real server, return only the requested header fields.
+            wanted = re.search(r"HEADER\.FIELDS \(([^()]*)\)", items)[1].lower().encode("ascii").split()
+            lines = re.split(rb"\r\n(?![ \t])", item["raw"].split(b"\r\n\r\n", 1)[0])
+            header = b"".join(line + b"\r\n" for line in lines if line.split(b":")[0].lower() in wanted) + b"\r\n"
             return ("OK", [(b"1 (UID %d BODY[HEADER] {%d}" % (uid, len(header)), header), b")"])
         if command == "SEARCH":
             criteria = args[1:]
@@ -767,6 +771,44 @@ class UpdateDraftTests(unittest.TestCase):
                 with self.assertRaisesRegex(mail.MailError, "Draft flag"):
                     self.update()
                 self.assertFalse([entry for entry in server.calls if entry[0] in ("APPEND", "STORE", "EXPUNGE")])
+
+    def test_draft_with_recipients_a_revision_would_drop_is_refused_before_any_change(self):
+        to = b"To: buyer@example.com\r\n"
+        for name, old, new in (
+            ("Cc", to, to + b"Cc: boss@example.com\r\n"),
+            ("Bcc", to, to + b"bcc: Audit <audit@example.com>\r\n"),
+            ("Reply-To", to, to + b"Reply-To: desk@example.org\r\n"),
+            ("more than one To", to, b"To: buyer@example.com,\r\n ann@example.com\r\n"),
+            ("more than one To", to, to + b"To: ann@example.com\r\n"),
+            ("more than one To", to, b"To: Team: buyer@example.com, ann@example.com;\r\n"),
+            # The email package reads one address here, or fails, so the rest would go unnoticed.
+            ("unreadable To", to, b"To: buyer@example.com; ann@example.com\r\n"),
+            ("unreadable To", to, b'To: "\r\n'),
+        ):
+            with self.subTest(name=name, new=new):
+                raw = draft_bytes().replace(old, new)
+                self.assertNotEqual(raw, draft_bytes())
+                server = self.server(raw=raw)
+                for args in ({}, {"format": "plain", "attachments": []}):
+                    with self.assertRaisesRegex(mail.MailError, f"{name}.*Ask the owner") as caught:
+                        self.update(**args)
+                    self.assertNotIn("@", str(caught.exception))
+                self.assert_untouched(server)
+                self.assertFalse(self.changes(server))
+                self.assertFalse(server.folders['"Trash"'])
+
+        raw = draft_bytes().replace(to, to + b"Cc: a@example.com\r\nBcc: b@example.com\r\n")
+        self.server(raw=raw)
+        with self.assertRaisesRegex(mail.MailError, "has Cc, Bcc\\."):
+            self.update()
+
+    def test_single_recipient_and_empty_headers_are_still_revised(self):
+        for line in (b"To: buyer@example.com\r\nCc: \r\nBcc:\r\nReply-To: \r\n", b"To: \r\n", b"",
+                     b"To: Buyer B. Smith <buyer@example.com>\r\n", b'To: "ann@example.com, Ann" <ann@example.com>\r\n'):
+            with self.subTest(line=line):
+                server = self.server(raw=draft_bytes().replace(b"To: buyer@example.com\r\n", line))
+                self.assertEqual(self.update()["status"], "updated")
+                self.assertEqual(list(self.drafts(server)), [100])
 
     def test_inbox_sent_and_other_mailbox_targets_are_refused_before_login(self):
         self.server()
@@ -1473,6 +1515,87 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
             ("räkning.pdf", "application/pdf", b"%PDF-1.7 own"),
             ("photo.jpg", "image/jpeg", b"\xff\xd8\xff\xe0\x00\x10"),
         ])
+
+    def test_a_content_id_never_hides_a_file(self):
+        # Some clients, such as Gmail on the web, give every attachment a Content-ID.
+        pdf = b'--B\r\nContent-Type: application/pdf; name="=?'
+        for name, headers in (
+            ("attachment", b"Content-ID: <f_abc123>\r\n"),
+            ("inline, not shown", b"Content-ID: <f_abc123>\r\n"),
+            # Shown or linked by the HTML text, but not an image: the owner would lose the file.
+            ("inline, shown", b"Content-ID: <logo>\r\n"),
+        ):
+            with self.subTest(name=name):
+                raw = client_draft().replace(pdf, b"--B\r\n" + headers + pdf[5:])
+                if name != "attachment":
+                    raw = raw.replace(b"Content-Disposition: attachment;", b"Content-Disposition: inline;")
+                server = self.server(raw=raw)
+                updated = self.update(format="plain")
+                names = ["räkning.pdf", "photo.jpg"]
+                self.assertEqual([item["filename"] for item in updated["attachments"]], names)
+                self.assertEqual([item[0] for item in files_of(self.revision(server))], names)
+
+        # A cid: URL may be percent-encoded, and HTML may escape it.
+        logo = client_draft().replace(b"Content-ID: <logo>", b"Content-ID: <logo&1@example.org>")
+        for url in (b"cid:logo&amp;1@example.org", b"CID:logo%261%40example.org"):
+            with self.subTest(url=url):
+                self.server(raw=logo.replace(b"cid:logo", url))
+                self.assertEqual(len(self.update(format="plain")["attachments"]), 2)
+
+    def test_a_file_that_the_html_text_links_to_is_kept(self):
+        image = b"--B-rel\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Disposition: inline\r\n"
+        contract = (b'--B-rel\r\nContent-Type: application/pdf; name="contract.pdf"\r\nContent-ID: <logo>\r\n'
+                    b"Content-Disposition: inline\r\n")
+        for markup in (b'<img src="cid:logo">', b'<object data="cid:logo"></object>', b'<a href="cid:logo">x</a>'):
+            for form in ("plain", "links"):
+                with self.subTest(markup=markup, format=form):
+                    raw = client_draft().replace(image, contract).replace(b'<img src="cid:logo">', markup)
+                    server = self.server(raw=raw)
+                    updated = self.update(format=form)
+                    self.assertEqual([item["filename"] for item in updated["attachments"]],
+                                     ["contract.pdf", "räkning.pdf", "photo.jpg"])
+                    self.assertEqual(files_of(self.revision(server))[0][0], "contract.pdf")
+                    self.assertFalse({"note", "left_out"} & updated.keys())
+
+    def test_the_result_names_the_images_that_went_with_the_html_text(self):
+        disposition = b"Content-ID: <logo>\r\nContent-Disposition: inline"
+        named = client_draft().replace(disposition, disposition + b'; filename="logo.png"')
+        for raw, name in ((client_draft(), "unnamed image png"), (named, "logo.png")):
+            with self.subTest(name=name):
+                self.server(raw=raw)
+                updated = self.update(format="plain")
+                self.assertEqual(updated["status"], "updated")
+                self.assertEqual(updated["left_out"], [name])
+                self.assertIn("left out: 1.", updated["note"])
+                self.assertNotIn(name, updated["note"])
+                self.assertNotIn(name, [item["filename"] for item in updated["attachments"]])
+
+        # Many images still give a short result, next to another note.
+        part = named[named.index(b"--B-rel\r\nContent-Type: image/png"):named.index(b"--B-rel--")]
+        server = self.server(raw=named.replace(part, part * 40))
+        server.fail_trash_store = True
+        updated = self.update(format="links")
+        self.assertEqual(updated["left_out"], ["logo.png"] * 10)
+        self.assertIn("left out: 40.", updated["note"])
+        self.assertIn(mail.TRASH_COPY_NOTE, updated["note"])
+
+    def test_draft_that_is_only_a_file_keeps_it(self):
+        head = draft_bytes().split(b"Content-Type:")[0]
+        for name, headers in (("offer.pdf", b'Content-Type: application/pdf; name="offer.pdf"\r\n'),
+                              ("notes.txt", b'Content-Type: text/plain\r\nContent-Disposition: attachment; '
+                                            b'filename="notes.txt"\r\n')):
+            with self.subTest(name=name):
+                raw = head + headers + b"Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n"
+                server = self.server(raw=raw)
+                self.assertEqual(self.update()["status"], "updated")
+                self.assertEqual([(item[0], item[2]) for item in files_of(self.revision(server))], [(name, b"%PDF-")])
+
+    def test_unnamed_text_attachment_is_kept(self):
+        raw = client_draft().replace(b'Content-Type: image/jpeg; name="photo.jpg"\r\n',
+                                     b"Content-Type: text/plain\r\nContent-Disposition: attachment\r\n")
+        self.server(raw=raw)
+        self.assertEqual([item["filename"] for item in self.update(format="plain")["attachments"]],
+                         ["räkning.pdf", "attachment.txt"])
 
     def test_attachments_list_replaces_and_empty_list_drops(self):
         old = self.ours(("offer.pdf", b"%PDF one"))

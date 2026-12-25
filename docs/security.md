@@ -8,7 +8,9 @@
 - **Drafts are plain text, with one To recipient.** There is no Cc or Bcc,
   and the only HTML is the optional [links format](tools.md#links), which
   turns `[Title](https://...)` into links and escapes everything else. Add
-  other formatting, Cc and Bcc in your mail client before sending. Check each
+  other formatting, Cc and Bcc in your mail client before sending, as the last
+  step: an agent can't revise a draft that has Cc, Bcc, Reply-To or a second To
+  recipient ([why](tools.md#what-a-revision-keeps)). Check each
   link's target there before you send: the broker checks that a URL is
   well-formed, not where it leads.
 - **Your mail client may rewrite a links draft** when you edit it. What it
