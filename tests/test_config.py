@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sendless_mcp import cli, config, core
+from sendless_mcp import __version__, cli, config, core
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "config.toml"
@@ -247,6 +248,12 @@ class UseTests(unittest.TestCase):
         with self.assertRaises(core.MailError):
             core.validate("save_draft", {"to": "a@example.com", "subject": "s", "body": "b",
                                          "reply_to": "work:10:2", "from_address": "orders@example.net"})
+
+
+class ReadmeTests(unittest.TestCase):
+    def test_quick_start_installs_this_version(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"--branch (\S+)", readme), [f"v{__version__}"])
 
 
 class CliTests(unittest.TestCase):

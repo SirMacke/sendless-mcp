@@ -38,7 +38,7 @@ your mailbox key and `agent` with the agent's user.
 
 ```sh
 # 1. Install root-owned, so the agent can't change the code that holds the password.
-git clone --branch v1.6.0 https://github.com/SirMacke/sendless-mcp.git
+git clone --branch v1.8.0 https://github.com/SirMacke/sendless-mcp.git
 cd sendless-mcp
 sudo python3 -m venv /opt/sendless-mcp
 sudo /opt/sendless-mcp/bin/pip install .
