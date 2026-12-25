@@ -14,7 +14,7 @@ All notable changes are listed here. The project follows
 - A long header can no longer hold the broker for seconds or minutes. Headers
   are cut to 1,200 characters before they are parsed instead of after, and are
   listed in `truncated_headers` as before.
-- Deeply nested parts can no longer hold the broker for half a minute. Parts
+- Deeply nested parts can no longer hold the broker for many seconds. Parts
   more than 20 levels deep are not opened, and `truncated` is `true` if that
   leaves text out.
 - `read_message` also survives broken MIME headers and invalid charsets. If the

@@ -579,7 +579,7 @@ class HostileMailTests(unittest.TestCase):
 
 
     def test_deep_nesting_is_cut_before_it_can_stall_the_broker(self):
-        # Each open multipart is compared with every later line: 965 levels and blank lines took over 30 seconds.
+        # Each open multipart is compared with every later line: 965 levels and blank lines took 6 to 35 seconds.
         nested = b"".join(b"Content-Type: multipart/mixed; boundary=B%d\n\n--B%d\n" % (i, i) for i in range(965))
         outer = b"Subject: x\nContent-Type: multipart/mixed; boundary=A\n\n--A\n\nHello\n--A\n"
         raw = outer + nested
@@ -587,10 +587,25 @@ class HostileMailTests(unittest.TestCase):
         entry = self.read(raw + b"\n" * ((mail.MAIL_BYTES - len(raw.replace(b"\n", b"\r\n"))) // 2 - 1))
         self.assertLess(time.process_time() - started, 5)
         self.assertEqual((entry["body"], entry["truncated"]), ("Hello", True))
+        parts = BytesParser(policy=mail.ReadPolicy()).parsebytes(raw).walk()
+        self.assertEqual(max(part.depth for part in parts), mail.NESTING_LIMIT + 1)
+
+    def test_text_is_read_up_to_the_nesting_limit(self):
+        raw = b"Content-Type: text/plain\n\nInner"
+        for depth in range(1, mail.NESTING_LIMIT + 1):
+            boundary = b"B%d" % depth
+            raw = (b"Content-Type: multipart/mixed; boundary=" + boundary + b"\n\n--" + boundary + b"\n" + raw
+                   + b"\n--" + boundary + b"--\n")
+        entry = self.read(raw)
+        self.assertEqual((entry["body"], entry["truncated"]), ("Inner", False))
+        entry = self.read(b"Content-Type: multipart/mixed; boundary=A\n\n--A\n" + raw + b"\n--A--\n")
+        self.assertEqual((entry["body"], entry["truncated"]), ("", True))
 
     def test_many_small_parts_do_not_stall_the_broker(self):
-        blocks = (mail.MAIL_BYTES - 1_000) // 2
-        for name, raw in (("parts", b"multipart/mixed; boundary=B\n\n" + b"--B\n\n" * (blocks // 4)),
+        blocks = (mail.MAIL_BYTES - 3_000) // 2
+        nested = b"".join(b"multipart/mixed; boundary=N%d\n\n--N%d\nContent-Type: " % (i, i) for i in range(19))
+        parts = b"multipart/mixed; boundary=B\n\n" + b"--B\n\n" * (blocks // 4)
+        for name, raw in (("parts", parts), ("nested parts", nested + parts),
                           ("status blocks", b"message/delivery-status\n\n" + b"\n" * blocks)):
             with self.subTest(name=name):
                 started = time.process_time()
