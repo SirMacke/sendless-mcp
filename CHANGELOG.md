@@ -3,6 +3,27 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- One malformed message no longer stops `list_inbox`, `search_sent`,
+  `search_drafts` or `read_message`. Python's email package raises on some
+  headers, for example `From: "`, and the whole page failed with it. Such a
+  header is now shown as it was sent, with control characters removed.
+- A long header can no longer hold the broker for seconds or minutes. Headers
+  are cut to 1,200 characters before they are parsed instead of after, and are
+  listed in `truncated_headers` as before.
+- `read_message` also survives broken MIME headers, invalid charsets and very
+  deep nesting. If the structure of a message cannot be read, it returns the
+  headers with an empty body and `truncated: true`.
+- `read_message` returns the text it used to leave out while reporting
+  `truncated: false`: text after an attachment, an HTML body followed by a
+  plain-text footer, and the HTML version when the plain one is blank. Text
+  parts are joined with an empty line, and `content_type` is `text/html` if any
+  of them is HTML. Attachments, named text files next to other text, and
+  forwarded messages are still left out.
+
 ## 1.8.0 - 2026-12-18
 
 ### Added

@@ -114,6 +114,47 @@ class DraftWirePolicy(policy.EmailPolicy):
 DRAFT_WIRE_POLICY = DraftWirePolicy(linesep="\r\n")
 
 
+class ReadPolicy(policy.EmailPolicy):
+    """policy.default for mail from strangers: no header may raise or stall the broker.
+
+    The email package raises many exception types on malformed headers, and a
+    long header can take minutes, because parsing time grows with the square of
+    the length. Headers are cut to HEADER_VALUE_LIMIT before parsing, and one
+    that still fails is returned as text. Results are kept so that a MIME header
+    is parsed once, so make a new instance for each call.
+    """
+
+    def __init__(self):
+        super().__init__()
+        object.__setattr__(self, "parsed", {})  # Policies refuse plain attribute assignment.
+
+    def header_fetch_parse(self, name, value):
+        key = (name.lower(), value)
+        if key not in self.parsed:
+            self.parsed[key] = self.parse_header(name, value)
+        return self.parsed[key]
+
+    def parse_header(self, name, value):
+        value = cut_header(value)
+        try:
+            return super().header_fetch_parse(name, value)
+        except Exception:
+            if name.lower().startswith("content-"):
+                # Callers need the parsed type, so keep "text/plain" or "attachment" and drop the parameters.
+                token = re.match(r"\s*([\w.+-]+(?:/[\w.+-]+)?)", value, re.ASCII)
+                return super().header_fetch_parse(name, token[1] if token else "")
+            text = value.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+            return re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
+
+
+def cut_header(value):
+    """At most HEADER_VALUE_LIMIT characters, without the word the cut would split unless it is very long."""
+    if len(value) <= HEADER_VALUE_LIMIT:
+        return value
+    end = HEADER_VALUE_LIMIT - 200
+    return value[:end] + re.sub(r"\s\S*\Z", "", value[end:HEADER_VALUE_LIMIT])
+
+
 def tool(name, description, properties, required=(), read_only=True, destructive=False):
     return {
         "name": name,
@@ -563,13 +604,14 @@ def describe(message, ref, scope="inbox"):
     truncated = []
     for field in fields:
         original = str(message.get(field, ""))
+        raw = next((value for name, value in message.raw_items() if name.lower() == field.lower()), "")
         value = original[:HEADER_VALUE_LIMIT]
         value = value.encode("utf-8", errors="replace").decode("utf-8")
         # Keep a full page within the socket response limit, even for
         # headers with multibyte characters or JSON escape sequences.
         while len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > HEADER_VALUE_LIMIT:
             value = value[:len(value) // 2]
-        if value != original:
+        if value != original or len(raw) > HEADER_VALUE_LIMIT:
             truncated.append(field.lower())
         entry[field.lower()] = value
     if truncated:
@@ -599,12 +641,13 @@ def list_messages(imap, validity, criteria, limit, before, scope="inbox"):
         raise MailError("The IMAP server returned an invalid message list.")
     ids = sorted(ids, key=int)[-limit:]
     messages = {}
+    parser = BytesParser(policy=ReadPolicy())
     headers = HEADERS if scope == "inbox" else SEARCH_HEADERS
     for item in result(imap.uid("FETCH", b",".join(ids), f"(UID {headers})")):
         if isinstance(item, tuple) and (uid := UID.search(item[0])):
             ref = f"{validity}:{uid[1].decode('ascii')}"
             ref = f"{MAILBOX.key}:{scope}:{ref}" if scope != "inbox" else f"{MAILBOX.key}:{ref}"
-            messages[uid[1]] = describe(BytesParser(policy=policy.default).parsebytes(item[1]), ref, scope)
+            messages[uid[1]] = describe(parser.parsebytes(item[1]), ref, scope)
     return [messages[uid] for uid in reversed(ids) if uid in messages]
 
 
@@ -635,24 +678,75 @@ def fetch_message(imap, uid, fields):
     raise MailError("The message is no longer in the selected folder.")
 
 
+def part_text(part):
+    """The text of one part. A charset that is unknown or fails to decode is read as UTF-8."""
+    try:
+        text = part.get_content(errors="replace")
+    except (LookupError, ValueError):
+        text = (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
+    # Some charsets decode to lone surrogates, which the reply cannot carry.
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def shown_texts(part):
+    """The (content type, text) pairs that a mail client shows as the message, in order.
+
+    A multipart that could not be split into parts gives (None, ""), so that
+    read_message can report that text is missing.
+    """
+    if part.is_attachment():
+        return []
+    content_type = part.get_content_type()
+    if part.get_content_maintype() != "multipart":
+        return [(content_type, part_text(part))] if content_type in ("text/plain", "text/html") else []
+    if not part.is_multipart():
+        return [(None, "")]
+    children = part.get_payload()
+    if content_type == "multipart/related":
+        start = part.get_param("start")
+        return shown_texts(next((child for child in children if start and child["Content-ID"] == start), children[0]))
+    if content_type == "multipart/alternative":
+        versions = [texts for texts in map(shown_texts, children) if texts]
+        filled = [texts for texts in versions if any(text.strip() for _, text in texts)]
+        plain = [texts for texts in filled if all(kind == "text/plain" for kind, _ in texts)]
+        return next(iter(plain or filled or versions), [])
+    # Named text is a file, like an attachment. It is shown only when there is no other text.
+    unnamed, named = [], []
+    for child in children:
+        is_file = child.get_content_maintype() != "multipart" and child.get_filename() is not None
+        (named if is_file else unnamed).extend(shown_texts(child))
+    return unnamed if any(text.strip() for _, text in unnamed) else named + unnamed
+
+
+def message_body(mail):
+    """(content type, body, whether every part of the structure could be read)."""
+    texts = shown_texts(mail)
+    kinds = [kind for kind, _ in texts]
+    # HTML if any of it is, so that the reader expects markup.
+    content_type = next((kind for kind in ("text/html", "text/plain") if kind in kinds), None)
+    filled = [text for _, text in texts if text.strip()]
+    return content_type, "\n\n".join(filled or [text for _, text in texts[:1]]), None not in kinds
+
+
 def read_message(imap, message):
     scope = reference_scope(message)
     uid = select_message(imap, message, scope)
     metadata, raw = fetch_message(imap, uid, f"RFC822.SIZE BODY.PEEK[]<0.{MAIL_BYTES}>")
-    mail = BytesParser(policy=policy.default).parsebytes(raw)
-    part = mail.get_body(preferencelist=("plain", "html"))
-    body = ""
-    if part is not None:
-        try:
-            body = part.get_content(errors="replace")
-        except (LookupError, UnicodeError):
-            body = (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
+    parser = BytesParser(policy=ReadPolicy())
+    try:
+        mail = parser.parsebytes(raw)
+        content_type, body, complete = message_body(mail)
+    except Exception:
+        # For example a RecursionError from deep nesting. The headers can still be read.
+        mail = parser.parsebytes(raw, headersonly=True)
+        content_type, body, complete = None, "", False
     size = SIZE.search(metadata)
     entry = {
         **describe(mail, message, scope),
-        "content_type": part.get_content_type() if part is not None else None,
+        "content_type": content_type,
         "body": body[:TEXT_LIMIT],
-        "truncated": len(body) > TEXT_LIMIT or len(raw) >= MAIL_BYTES or (bool(size) and int(size[1]) > len(raw)),
+        "truncated": (not complete or len(body) > TEXT_LIMIT or len(raw) >= MAIL_BYTES
+                      or (bool(size) and int(size[1]) > len(raw))),
     }
     if scope == "drafts":
         matches = result(imap.uid("SEARCH", None, "UID", uid, "DRAFT"))

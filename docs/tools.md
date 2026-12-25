@@ -3,7 +3,7 @@
 | Tool | What it does |
 |---|---|
 | `list_inbox` | Lists recent Inbox headers, newest first, without marking them read. Pages with `before`. |
-| `read_message` | Reads one Inbox, Sent or Drafts message with `BODY.PEEK`. Returns headers and up to 30,000 characters of the text body. |
+| `read_message` | Reads one Inbox, Sent or Drafts message with `BODY.PEEK`. Returns headers and up to 30,000 characters of the text body, with `truncated: true` if text is missing. |
 | `search_sent` | Searches Sent by `to`, `cc`, `text`, `message_id` or `reply_to` (In-Reply-To and References). |
 | `search_drafts` | Searches Drafts by `to`, `message_id` or `reply_to`. |
 | `save_draft` | Appends a new plain-text draft with the `\Draft` flag. Takes one recipient, an optional Inbox `reply_to` for threading, optional attachments and an optional `format` (see [Links](#links)). A repeated identical call returns `already_saved`. |

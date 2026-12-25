@@ -464,6 +464,146 @@ class MailBoundaryTests(unittest.TestCase):
         self.assertEqual(json.loads(result["content"][0]["text"]), {"error": "Response exceeded the limit."})
 
 
+class HostileMailTests(unittest.TestCase):
+    """Anyone can send a message, so no message may stop the others from being read."""
+
+    GOOD = b"From: a@example.org\r\nSubject: good\r\n\r\n"
+    # Each of these makes Python's email package raise on at least one supported version.
+    BROKEN_ADDRESSES = {
+        "lone quote": b'"',
+        "encoded line break": b"=?utf-8?q?=0D=0Ax?= <a@example.org>",
+        "nested comments": b"(" * 900,
+    }
+
+    def fetch(self, name, *raws, **args):
+        """One read call against a folder that holds these messages, as the agent receives it."""
+        imap = Mock()
+        imap.select.return_value = ("OK", [b"1"])
+        imap.response.side_effect = lambda code: (code, [b"10"])
+        rows = [(b"%d (UID %d RFC822.SIZE %d BODY[]<0> {%d}" % (uid, uid, len(raw), len(raw)), raw[:mail.MAIL_BYTES])
+                for uid, raw in enumerate(raws, 1)]
+        uids = b" ".join(b"%d" % uid for uid in range(1, len(raws) + 1))
+        imap.uid.side_effect = lambda command, *_: ("OK", [uids] if command == "SEARCH" else rows)
+        connect = MagicMock()
+        connect.return_value.__enter__.return_value = imap
+        # Through the wire format, because a reply that cannot be encoded is lost too.
+        return json.loads(mail.encode_line(mail.dispatch({"name": name, "arguments": args}, connect)))
+
+    def read(self, raw):
+        return self.fetch("read_message", raw.replace(b"\n", b"\r\n"), message="example:10:1")
+
+    def test_a_broken_header_is_shown_raw_and_hides_no_message(self):
+        cases = [(field, name, value) for field in (b"From", b"To", b"Cc", b"Reply-To")
+                 for name, value in self.BROKEN_ADDRESSES.items()]
+        cases.append((b"Date", "huge year", b"1 Jan 999999999999999999999 00:00:00 +0000"))
+        for field, name, value in cases:
+            with self.subTest(field=field, name=name):
+                raw = field + b": " + value + b"\nSubject: bad\n\n"
+                bad, good = self.fetch("list_inbox", self.GOOD, raw.replace(b"\n", b"\r\n"))
+                self.assertEqual((bad["subject"], good["subject"]), ("bad", "good"))
+                shown = bad[field.decode().lower()]
+                self.assertTrue(shown)
+                self.assertNotRegex(shown, r"[\x00-\x1f\x7f]")
+                self.assertEqual(self.read(raw + b"Hello")["body"], "Hello")
+
+    def test_a_broken_header_keeps_control_characters_out(self):
+        [entry] = self.fetch("list_inbox", b"From: =?utf-8?q?=0D=0Ax?= \x00\x1b[2J\r\n\tBcc: x\r\n\r\n")
+        self.assertNotRegex(entry["from"], r"[\x00-\x1f\x7f]")
+        self.assertEqual(entry["to"], "")
+
+    def test_long_headers_are_cut_before_they_are_parsed(self):
+        # Parsing time grows with the square of the length: 48 KB took over 8 seconds.
+        started = time.process_time()
+        [entry] = self.fetch("list_inbox", b"From: " + b'"" ' * 16_000 + b"\r\nSubject: long\r\n\r\n")
+        self.assertLess(time.process_time() - started, 3)
+        self.assertEqual((entry["subject"], entry["truncated_headers"]), ("long", ["from"]))
+
+    def test_a_long_recipient_list_is_still_decoded_and_marked_as_cut(self):
+        person = "=?utf-8?q?=C3=85sa?= <asa{}@example.org>"
+        raw = "To: " + ",\r\n ".join(person.format(i) for i in range(200)) + "\r\n\r\n"
+        [entry] = self.fetch("list_inbox", raw.encode("ascii"))
+        self.assertTrue(entry["to"].startswith("Åsa <asa0@example.org>, Åsa <asa1@example.org>, "))
+        self.assertNotIn("=?", entry["to"])
+        self.assertEqual(entry["truncated_headers"], ["to"])
+
+    def test_broken_mime_headers_do_not_hide_the_body(self):
+        for header in (b"Content-Type: text/plain " + b"(" * 900,
+                       b"Content-Type: text/plain" + b";a=b" * 20_000,
+                       b"Content-Disposition: " + b"(" * 900,
+                       b"Content-Transfer-Encoding: " + b"(" * 900,
+                       b'Content-Type: text/plain; charset="a\0b"',
+                       b"Content-Type: text/plain; charset*=us-ascii''a%00b",
+                       b"Content-Type: text/plain; charset=unknown"):
+            with self.subTest(header=header[:60]):
+                started = time.process_time()
+                entry = self.read(b"Subject: x\n" + header + b"\n\nHello")
+                self.assertLess(time.process_time() - started, 3)
+                self.assertEqual((entry["subject"], entry["body"]), ("x", "Hello"))
+
+    def test_a_body_with_a_lone_surrogate_reaches_the_agent(self):
+        entry = self.read(b"Content-Type: text/plain; charset=utf-7\n\nHi +2AA- there")
+        self.assertEqual(entry["body"], "Hi ? there")
+
+    def test_a_structure_that_cannot_be_read_is_reported_as_truncated(self):
+        nested = b"".join(b"Content-Type: multipart/mixed; boundary=B%d\n\n--B%d\n" % (i, i) for i in range(1_500))
+        for name, raw in (("nested", nested + b"\nHello"), ("no boundary", b"Content-Type: multipart/mixed\n\nHello")):
+            with self.subTest(name=name):
+                entry = self.read(b"Subject: x\n" + raw)
+                self.assertEqual((entry["subject"], entry["body"], entry["content_type"], entry["truncated"]),
+                                 ("x", "", None, True))
+
+
+class MessageBodyTests(unittest.TestCase):
+    """read_message shows the text a mail client shows, or says that some is missing."""
+
+    PLAIN, HTML = b"Content-Type: text/plain\n\n", b"Content-Type: text/html\n\n"
+    PDF = b"Content-Type: application/pdf\n\nx"
+
+    read, fetch = HostileMailTests.read, HostileMailTests.fetch
+
+    def body(self, subtype, *parts):
+        entry = self.read(self.multipart(subtype, *parts))
+        self.assertFalse(entry["truncated"])
+        return entry["content_type"], entry["body"]
+
+    @staticmethod
+    def multipart(subtype, *parts):
+        boundary = b"B" + subtype
+        return (b"Content-Type: multipart/" + subtype + b"; boundary=" + boundary + b"\n\n"
+                + b"".join(b"--" + boundary + b"\n" + part + b"\n" for part in parts) + b"--" + boundary + b"--\n")
+
+    def test_text_around_a_file_is_joined(self):
+        self.assertEqual(self.body(b"mixed", self.PLAIN + b"first", self.PDF, self.PLAIN + b"second"),
+                         ("text/plain", "first\n\nsecond"))
+        self.assertEqual(self.body(b"mixed", self.HTML + b"<p>1</p>", self.PDF, self.HTML + b"<p>2</p>"),
+                         ("text/html", "<p>1</p>\n\n<p>2</p>"))
+
+    def test_a_plain_footer_does_not_replace_an_html_body(self):
+        self.assertEqual(self.body(b"mixed", self.HTML + b"<p>Offer</p>", self.PLAIN + b"list footer"),
+                         ("text/html", "<p>Offer</p>\n\nlist footer"))
+
+    def test_a_blank_plain_version_gives_way_to_html(self):
+        self.assertEqual(self.body(b"alternative", self.PLAIN + b" ", self.HTML + b"<p>Real</p>"),
+                         ("text/html", "<p>Real</p>"))
+        related = self.multipart(b"related", self.HTML + b"<p>Real</p>", b"Content-Type: image/png\n\nx")
+        self.assertEqual(self.body(b"alternative", self.PLAIN + b"\n", related), ("text/html", "<p>Real</p>"))
+
+    def test_the_plain_version_is_still_preferred(self):
+        both = self.multipart(b"alternative", self.PLAIN + b"Text", self.HTML + b"<p>Text</p>")
+        self.assertEqual(self.read(both)["body"], "Text")
+        self.assertEqual(self.body(b"mixed", both, self.PDF, self.PLAIN + b"footer"), ("text/plain", "Text\n\nfooter"))
+
+    def test_files_and_forwarded_messages_stay_out_of_the_body(self):
+        named = b'Content-Type: text/plain; name="log.txt"\nContent-Disposition: inline; filename="log.txt"\n\nLOG'
+        attached = b"Content-Type: text/plain\nContent-Disposition: attachment\n\nATTACHED"
+        forwarded = b"Content-Type: message/rfc822\n\nSubject: inner\n\nINNER"
+        self.assertEqual(self.body(b"mixed", self.PLAIN + b"Text", named, attached, forwarded), ("text/plain", "Text"))
+        # As before, an inline text file is shown when the message has no other text.
+        self.assertEqual(self.body(b"mixed", self.PDF, named), ("text/plain", "LOG"))
+        self.assertEqual(self.body(b"mixed", named, self.PLAIN), ("text/plain", "LOG"))
+        self.assertEqual(self.body(b"mixed", self.PDF, attached), (None, ""))
+
+
 def serve_bytes(chunks, connect, pause=0.0):
     """Run serve_client on one end of a socket pair while a thread sends chunks; return the reply line."""
     broker, client = socket.socketpair()
