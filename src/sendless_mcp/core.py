@@ -709,7 +709,9 @@ def special_folder(imap, scope):
     for row in result(imap.list('""', '"*"')):
         if not isinstance(row, bytes):
             continue
-        match = re.fullmatch(rb'\(([^)]*)\) (?:NIL|"[^"]*") ("[A-Za-z0-9 ._&/+:-]+"|[A-Za-z0-9._&/+:-]+)', row)
+        # The name goes into later commands as the server wrote it, so only characters
+        # that cannot end or extend an IMAP string are accepted.
+        match = re.fullmatch(rb'\(([^)]*)\) (?:NIL|"[^"]*") ("[A-Za-z0-9 ._&/+:,\[\]-]+"|[A-Za-z0-9._&/+:,\[\]-]+)', row)
         if match and SPECIAL_USE[scope] in match[1].lower().split():
             folders.append(match[2].decode("ascii"))
     if len(folders) != 1:
