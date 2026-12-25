@@ -27,6 +27,8 @@ class ParseTests(unittest.TestCase):
         for key, mailbox in parsed.mailboxes.items():
             self.assertEqual(mailbox.key, key)
             self.assertTrue(mailbox.address.endswith(".example") or "example." in mailbox.address)
+            # A new user who sets address and leaves the rest alone must log in as that address.
+            self.assertEqual(mailbox.username, mailbox.address)
 
     def test_defaults(self):
         parsed = config.parse(MINIMAL)
@@ -271,7 +273,7 @@ class CliTests(unittest.TestCase):
     def test_check_reports_the_selected_mailbox(self):
         code, out, _ = self.main("--config", str(self.path), "--check")
         self.assertEqual(code, 0)
-        self.assertIn("work: me@example.com via imap.example.com:993, socket /run/sendless-mcp-work.sock", out)
+        self.assertIn("work: me@example.com via imap.example.com:993, login me@example.com, socket /run/sendless-mcp-work.sock", out)
         self.assertIn("outbox /srv/outbox", out)
         code, _, err = self.main("--config", str(self.path), "other", "--check")
         self.assertEqual(code, 2)

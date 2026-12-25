@@ -25,9 +25,10 @@ address = "me@example.com"
 # IMAP over implicit TLS (IMAPS). STARTTLS and plain IMAP are not supported.
 imap_host = "imap.example.com"
 imap_port = 993
-# IMAP login, if it differs from address. Use an app password or a separate
-# identity that can use IMAP but not send mail, if your provider offers one.
-username = "me@example.com"
+# Optional. IMAP login; uncomment it only if it differs from address. Use an app
+# password or a separate identity that can use IMAP but not send mail, if your
+# provider offers one.
+#username = "imap-only@example.com"
 # Unix socket of this mailbox's broker; must match ListenStream= in the
 # socket unit. Default: /run/sendless-mcp-<key>.sock
 socket = "/run/sendless-mcp-work.sock"

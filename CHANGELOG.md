@@ -10,6 +10,12 @@ All notable changes are listed here. The project follows
 - `update_draft` refuses a draft that has Cc, Bcc, Reply-To or more than one To
   recipient, before any change on the server. Before, the revision dropped them
   without a note. The error tells the agent to ask the owner.
+- When a call fails with the generic connection error, the broker writes one line
+  to the system log with the kind of failure, such as a refused login or an
+  untrusted certificate. It never holds the server's reply, mail content or the
+  password. See [Troubleshooting](docs/configuration.md#troubleshooting).
+- `--check` also prints the login name. In `examples/config.toml`, `username` is
+  now commented out: left as it was, it logged in as the example address.
 
 ### Fixed
 
@@ -27,6 +33,12 @@ All notable changes are listed here. The project follows
 - A connection lost at the end of a call no longer hides the result or the
   error. If it was lost while `update_draft` removed the old version, retrying
   the same update now finishes the removal instead of being refused.
+- `list_inbox` no longer fails on an Inbox with more than about 140,000 messages.
+- A malformed recipient such as `bob@`, or a line break character such as U+2028
+  in the subject, now gets an error that names the field instead of the generic
+  connection error.
+- A request that is too long, or not valid JSON, no longer ends the MCP client
+  and with it all mail tools. A too long call gets an error that says so.
 
 ## 1.8.0 - 2026-12-18
 

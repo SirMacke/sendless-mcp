@@ -33,13 +33,15 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import __version__
-from .config import Mailbox  # noqa: F401  (re-exported for callers and tests)
+from .config import Mailbox, plain_address  # noqa: F401  (Mailbox is re-exported for callers and tests)
 
 # Set by use() from the configuration before any request is served.
 MAILBOX = None
 OUTBOX = None
 ID_PREFIX = "mcp"
 REQUEST_LIMIT = 160_000
+# The MCP client reads a longer request line up to here, only to answer it with an error under its id.
+REFUSED_REQUEST_LIMIT = 8 * 1024 * 1024
 RESPONSE_LIMIT = 500_000
 MAIL_BYTES = 262_144
 # Draft attachments: checked by the MCP client before it reads a file and again by the broker.
@@ -431,6 +433,21 @@ def read_line(stream, limit, structure_limit=None):
     return json.loads(line)
 
 
+def read_request(stream):
+    """Client side: one request and whether it is too long to serve.
+
+    Any longer line is still read to its end, so the next request starts clean.
+    """
+    line = stream.readline(REFUSED_REQUEST_LIMIT)
+    if not line:
+        raise EOFError
+    if not line.endswith(b"\n"):
+        while line and not line.endswith(b"\n"):
+            line = stream.readline(65_536)
+        raise MailError("Request exceeded the protocol limit.")
+    return json.loads(line), len(line) > REQUEST_LIMIT
+
+
 def encode_line(value):
     return json.dumps(value, ensure_ascii=False).encode("utf-8") + b"\n"
 
@@ -573,20 +590,10 @@ def validate(name, args):
             if sender in MAILBOX.reply_aliases and "reply_to" not in args:
                 raise MailError(f"{sender} is a reply alias: it can be used only with reply_to, on a reply "
                                 "to an Inbox message addressed solely to it.")
-        if (
-            not isinstance(to, str)
-            or len(to) > 254
-            or not to.isascii()
-            or re.search(r"[\s\x00-\x1f\x7f]", to)
-        ):
+        if not plain_address(to):
             raise MailError("Use one plain email address.")
-        try:
-            address = Address(addr_spec=to)
-            if not address.username or not address.domain or address.addr_spec != to:
-                raise ValueError
-        except (ValueError, IndexError):
-            raise MailError("Use one plain email address.") from None
-        if not isinstance(subject, str) or len(subject) > 240 or re.search(r"[\x00-\x1f\x7f]", subject):
+        # The email package also refuses the line breaks beyond ASCII that str.splitlines knows.
+        if not isinstance(subject, str) or len(subject) > 240 or re.search(r"[\x00-\x1f\x7f\x85\u2028\u2029]", subject):
             raise MailError("Invalid draft subject.")
         if not isinstance(body, str) or not body.strip() or len(body) > TEXT_LIMIT or "\x00" in body:
             raise MailError("Use a nonempty plain-text draft body within the size limit.")
@@ -643,19 +650,38 @@ def describe(message, ref, scope="inbox"):
 
 
 def list_inbox(imap, limit=10, before=None):
+    """One page, found by position: a search for all of a very large Inbox gives a line that imaplib refuses.
+
+    The search with before names only the messages after it, so it grows with the pages already read.
+    """
     validity = select_folder(imap, "INBOX")
-    return list_messages(imap, validity, ("ALL",), limit, before)
+    _, values = imap.response("EXISTS")
+    if not values or not values[-1] or not values[-1].isdigit():
+        raise MailError("The IMAP server did not report the size of the Inbox.")
+    last = int(values[-1])
+    if before:
+        cursor = int(valid_cursor(validity, before, "inbox"))
+        # A range that ends in * always includes the newest message, even an older one than the cursor.
+        newer = result(imap.uid("SEARCH", None, "UID", f"{cursor}:*"))
+        last -= sum(int(uid) >= cursor for uid in (newer[0] or b"").split()) if newer else 0
+    if last < 1:
+        return []
+    return list_messages(imap, validity, (f"{max(1, last - limit + 1)}:{last}",), limit, before)
+
+
+def valid_cursor(validity, before, scope):
+    old_validity, cursor = valid_ref(before, scope)
+    if validity != old_validity:
+        raise MailError("The folder changed. Start again from the newest matches.")
+    return cursor
 
 
 def list_messages(imap, validity, criteria, limit, before, scope="inbox"):
     if before:
-        old_validity, cursor = valid_ref(before, scope)
-        if validity != old_validity:
-            raise MailError("The folder changed. Start again from the newest matches.")
+        cursor = valid_cursor(validity, before, scope)
         if cursor == "1":
             return []
-        cursor_criteria = ("UID", f"1:{int(cursor) - 1}")
-        criteria = cursor_criteria if criteria == ("ALL",) else (*cursor_criteria, *criteria)
+        criteria = ("UID", f"1:{int(cursor) - 1}", *criteria)
     matches = result(imap.uid("SEARCH", None, *criteria))
     ids = matches[0].split() if matches and matches[0] else []
     if not ids:
@@ -1523,15 +1549,19 @@ OPERATIONS = {
 }
 
 
+def close_connection(imap):
+    try:
+        imap.shutdown()
+    except Exception:
+        pass
+
+
 def end_session(imap):
     """Log out. A failure here must not replace the call's result or its error."""
     try:
         imap.logout()  # Marks the connection as logged out first, so leaving its with block does nothing more.
     except Exception:
-        try:
-            imap.shutdown()
-        except Exception:
-            pass
+        close_connection(imap)
 
 
 def dispatch(request, connect):
@@ -1552,18 +1582,74 @@ def dispatch(request, connect):
             end_session(imap)
 
 
+class LoginRefused(Exception):
+    """The IMAP server answered the login with NO or BAD."""
+
+
+class LoginNotSent(Exception):
+    """imaplib cannot send this user name or password, for example because it is not ASCII."""
+
+
+def log_in(imap, credential):
+    try:
+        imap.login(MAILBOX.username, credential)
+    except imaplib.IMAP4.abort:
+        raise  # The connection broke, so the login was not refused.
+    except imaplib.IMAP4.error:
+        raise LoginRefused from None
+    except ValueError:
+        raise LoginNotSent from None
+
+
+# The first match counts, so subclasses come before their base class.
+FAILURE_KINDS = (
+    (LoginRefused, "the server refused the login"),
+    (LoginNotSent, "the user name or password has characters that cannot be sent"),
+    (socket.gaierror, "the server name could not be resolved"),
+    (ssl.SSLCertVerificationError, "the server's TLS certificate was not accepted"),
+    (ssl.SSLError, "TLS failed"),
+    (TimeoutError, "no answer in time"),
+    (imaplib.IMAP4.abort, "the connection was lost"),
+    (imaplib.IMAP4.error, "the server rejected a command or sent an unusable answer"),
+    (OSError, "the connection failed"),
+)
+
+
+def log_failure(request, error):
+    """Tell the administrator, on stderr, which kind of failure the agent's generic error stands for.
+
+    Only fixed text and the exception's class. Its message may quote the server, mail or the password.
+    """
+    name = request.get("name") if isinstance(request, dict) else None
+    if isinstance(name, str) and name in OPERATIONS:
+        kind = next((text for types, text in FAILURE_KINDS if isinstance(error, types)), "unexpected error")
+    else:
+        name, kind = "request", "the client's request could not be read"
+    details = type(error).__name__
+    if isinstance(error, ssl.SSLCertVerificationError):
+        details += f", code {getattr(error, 'verify_code', None)}"
+    try:
+        print(f"sendless-mcp: {MAILBOX.key}: {name} failed: {kind} ({details})", file=sys.stderr, flush=True)
+    except OSError:
+        pass  # Without a working log, the agent must still get its answer.
+
+
 def serve_client(client, connect):
     with client:
         try:
+            request = None
             reader = io.BufferedReader(DeadlineReader(client, time.monotonic() + REQUEST_DEADLINE), 65_536)
             try:
-                response = {"data": dispatch(read_line(reader, BROKER_REQUEST_LIMIT, REQUEST_LIMIT), connect)}
+                request = read_line(reader, BROKER_REQUEST_LIMIT, REQUEST_LIMIT)
+                response = {"data": dispatch(request, connect)}
             except EOFError:
                 return
             except MailError as error:
                 response = {"error": str(error)}
-            except Exception:
-                response = {"error": "Mail connection or operation failed. No automatic retry was made."}
+            except Exception as error:
+                log_failure(request, error)
+                response = {"error": "Mail connection or operation failed. No automatic retry was made. "
+                                     "The broker's system log names the kind of failure."}
             # sendall's timeout covers the whole response, so a slow reader cannot hold the broker.
             client.settimeout(RESPONSE_DEADLINE)
             client.sendall(encode_line(response))
@@ -1583,9 +1669,9 @@ def broker():
     def connect():
         imap = ImapSession(MAILBOX.imap_host, MAILBOX.imap_port, ssl_context=tls)
         try:
-            imap.login(MAILBOX.username, credential)
+            log_in(imap, credential)
         except Exception:
-            imap.shutdown()
+            close_connection(imap)
             raise
         return imap
 
@@ -1670,15 +1756,20 @@ def mcp_request(request):
 def stdio():
     while True:
         try:
-            request = read_line(sys.stdin.buffer, REQUEST_LIMIT)
+            request, oversized = read_request(sys.stdin.buffer)
         except EOFError:
             break
-        except (MailError, ValueError):
+        except (MailError, ValueError, RecursionError):
             write_line(sys.stdout.buffer, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid request line."}})
-            break
+            continue
         if not isinstance(request, dict) or "id" not in request:
             continue
         reply = {"jsonrpc": "2.0", "id": request["id"]}
+        if oversized:
+            reply["error"] = {"code": -32600, "message": f"The request is over {REQUEST_LIMIT:,} bytes, so nothing "
+                                                         "was done. Shorten it."}
+            write_line(sys.stdout.buffer, reply)
+            continue
         try:
             reply["result"] = mcp_request(request)
         except KeyError:

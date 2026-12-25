@@ -93,7 +93,8 @@ never reads the password.
 
 Command line: `sendless-mcp [--config PATH] [--check] [MAILBOX] [broker]`.
 `--check` validates the config and the selected mailbox, prints its address,
-server, socket and outbox, and exits.
+server, login name, socket and outbox, and exits. It does not contact the server
+or test the password.
 
 ## systemd units
 
@@ -134,3 +135,33 @@ comments in the unit files explain each setting.
 3. `sudo systemctl enable --now sendless-mcp@<key>.socket`
 4. Run `/opt/sendless-mcp/bin/sendless-mcp <key> --check` as the agent's user and register another
    MCP server with `<key>` as its argument.
+
+## Troubleshooting
+
+When the mail server can't be reached or refuses something, the agent only hears
+"Mail connection or operation failed". The broker writes the kind of failure to
+the system log, one line per failed call:
+
+```sh
+sudo journalctl -u sendless-mcp@work.service
+```
+
+```
+sendless-mcp: work: list_inbox failed: the server refused the login (LoginRefused)
+```
+
+| The log says | Check |
+|---|---|
+| the server name could not be resolved | `imap_host`, and DNS on this machine. |
+| the connection failed | `imap_port`, and firewalls. |
+| no answer in time | `imap_host` and `imap_port`, and firewalls. The server may also be slow. |
+| the server's TLS certificate was not accepted | `imap_host` must be a name on the certificate (code 62). Other common codes: 10 is expired, 18, 19 and 20 are an issuer this machine doesn't trust. |
+| TLS failed | `imap_port` must be the port for implicit TLS, usually 993, not 143. |
+| the server refused the login | The login name that `--check` prints, and the password file. Many providers need an app password. |
+| the user name or password has characters that cannot be sent | Use a password with only ASCII characters. |
+
+After changing the config or the password file, run
+`sudo systemctl stop sendless-mcp@work.service`. The next call starts the broker
+with the new values.
+
+The line never holds the server's reply, mail content or the password.

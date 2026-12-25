@@ -5,7 +5,7 @@
 #
 # It scores the service with systemd-analyze, installs the units unchanged,
 # and drives list_inbox from the MCP client, through the hardened broker, over
-# TLS to a local fake IMAP server.
+# TLS to a local fake IMAP server. Then it does the same with a wrong password.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
@@ -63,6 +63,19 @@ refused = replies[3]["result"]
 assert refused["isError"] and "Unsupported mail operation" in refused["content"][0]["text"], refused
 print("end-to-end OK")
 PY
+
+echo "== A refused login is named in the journal, without the server's reply or the password"
+wrong=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+printf '%s\n' "$wrong" | sudo tee /etc/sendless-mcp/ci/imap-password > /dev/null
+sudo systemctl stop sendless-mcp@ci.service  # The next call starts it with the new password.
+printf '%s\n' "$requests" | sg sendless-mcp -c "/opt/sendless-mcp/bin/sendless-mcp ci" > "$work/refused"
+grep -q "Mail connection or operation failed" "$work/refused"
+sudo journalctl --sync
+sudo journalctl -u sendless-mcp@ci.service --no-pager > "$work/journal"
+grep "sendless-mcp: ci: list_inbox failed: the server refused the login (LoginRefused)" "$work/journal"
+if grep -qF -e AUTHENTICATIONFAILED -e "$wrong" -e "$password" "$work/journal" "$work/refused"; then
+  echo "the journal or the reply holds server text or a password"; exit 1
+fi
 
 echo "== Broker state and journal"
 systemctl show sendless-mcp@ci.service -p User -p ActiveState -p Result -p MemoryMax

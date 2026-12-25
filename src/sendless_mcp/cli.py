@@ -38,6 +38,7 @@ def main(argv=None):
         return 2
     if args.check:
         print(f"{mailbox.key}: {mailbox.address} via {mailbox.imap_host}:{mailbox.imap_port}, "
+              f"login {mailbox.username}, "
               f"socket {mailbox.socket}" + ("" if broker else f", outbox {core.OUTBOX}"))
         return 0
     if broker:

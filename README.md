@@ -71,7 +71,8 @@ claude mcp add --scope user work-mail -- /opt/sendless-mcp/bin/sendless-mcp work
 Before you trust it with real mail, save and revise one test draft. Check in
 your mail client that it has the right From address and that the old version
 is in Trash. For Codex, `.mcp.json` and more mailboxes, see
-[Configuration](docs/configuration.md).
+[Configuration](docs/configuration.md). If the first call fails, see
+[Troubleshooting](docs/configuration.md#troubleshooting).
 
 ## Tools
 
