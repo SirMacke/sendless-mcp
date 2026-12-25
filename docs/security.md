@@ -25,7 +25,9 @@
   folders still file it under the conversation: Mailspring hides it in the
   open conversation but counts it in the thread list's message count.
 - **One call at a time.** Each mailbox's broker serves one connection at a
-  time, with a 35-second client timeout (180 seconds for draft writes). That
+  time, with a 35-second client timeout (180 seconds for draft writes, of which
+  the upload to the IMAP server may take 150: about 2 Mbit/s for the largest
+  draft). That
   serialization is what makes repeated identical saves deduplicate. A request
   must arrive within 30 seconds.
 - **Sandbox.** The example service unit scores 1.1 ("OK") with

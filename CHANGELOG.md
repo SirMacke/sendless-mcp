@@ -17,6 +17,15 @@ All notable changes are listed here. The project follows
   which some mail clients give to every file. Only images that the draft's HTML
   text shows in place are left out. An unnamed text attachment, and a draft that
   is a single file without text, now also keep their file.
+- Drafts with large attachments no longer fail on ordinary upload speeds. The
+  8-second socket timeout covered the whole upload; it is now 150 seconds for
+  that step.
+- `save_draft` no longer answers `already_saved` for a draft that is marked
+  deleted (it saves a new one) or that was edited since (it returns an error
+  with the draft's reference).
+- A connection lost at the end of a call no longer hides the result or the
+  error. If it was lost while `update_draft` removed the old version, retrying
+  the same update now finishes the removal instead of being refused.
 
 ## 1.8.0 - 2026-12-18
 
