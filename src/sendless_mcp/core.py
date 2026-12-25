@@ -676,7 +676,7 @@ def store_flag(imap, uid, flag, enabled, writable):
     if flag.lower() not in writable and not (flag.startswith(b"$") and rb"\*" in writable):
         raise MailError("The IMAP server does not allow this flag to be changed in the selected folder.")
     mode = "+FLAGS.SILENT" if enabled else "-FLAGS.SILENT"
-    result(imap.uid("STORE", uid, mode, f"({flag.decode('ascii')})"))  # Text: imaplib in Python 3.14.8 refuses bytes.
+    result(imap.uid("STORE", uid, mode, f"({flag.decode('ascii')})"))  # Text: newer imaplib versions refuse bytes.
 
 
 def set_message_flag(imap, message, flag, enabled, *, conflicting=None):
