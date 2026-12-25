@@ -676,7 +676,7 @@ def store_flag(imap, uid, flag, enabled, writable):
     if flag.lower() not in writable and not (flag.startswith(b"$") and rb"\*" in writable):
         raise MailError("The IMAP server does not allow this flag to be changed in the selected folder.")
     mode = "+FLAGS.SILENT" if enabled else "-FLAGS.SILENT"
-    result(imap.uid("STORE", uid, mode, b"(" + flag + b")"))
+    result(imap.uid("STORE", uid, mode, f"({flag.decode('ascii')})"))  # Text: newer imaplib versions refuse bytes.
 
 
 def set_message_flag(imap, message, flag, enabled, *, conflicting=None):
@@ -1215,14 +1215,14 @@ def copy_draft_to_trash(imap, uid, trash, size):
         state = draft_state(imap, copied)
         if state is None or state[1] != size:
             return False
-        result(imap.uid("STORE", copied, "-FLAGS.SILENT", rb"(\Draft)"))
+        result(imap.uid("STORE", copied, "-FLAGS.SILENT", r"(\Draft)"))
         state = draft_state(imap, copied)
         if state is None or rb"\draft" in state[0]:
             return False
     except Exception:
         return False
     try:
-        imap.uid("STORE", copied, "+FLAGS.SILENT", rb"(\Seen)")  # Cosmetic: the copy no longer counts as unread.
+        imap.uid("STORE", copied, "+FLAGS.SILENT", r"(\Seen)")  # Cosmetic: the copy no longer counts as unread.
     except Exception:
         pass
     return True
@@ -1230,7 +1230,7 @@ def copy_draft_to_trash(imap, uid, trash, size):
 
 def clear_deleted(imap, uid):
     try:
-        imap.uid("STORE", uid, "-FLAGS.SILENT", rb"(\Deleted)")
+        imap.uid("STORE", uid, "-FLAGS.SILENT", r"(\Deleted)")
     except Exception:
         pass
 
@@ -1247,7 +1247,7 @@ def remove_replaced_draft(imap, uid, before):
         "Retry the same update to finish."
     )
     try:
-        result(imap.uid("STORE", uid, "+FLAGS.SILENT", rb"(\Deleted)"))
+        result(imap.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)"))
         # UID EXPUNGE (RFC 4315) removes only this UID, never other \Deleted mail.
         result(imap.uid("EXPUNGE", uid))
         remaining = result(imap.uid("SEARCH", None, "UID", uid))
