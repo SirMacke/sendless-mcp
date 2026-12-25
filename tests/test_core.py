@@ -580,6 +580,16 @@ class FailureLogTests(unittest.TestCase):
                 imap.login.side_effect = raised
                 self.assertIn(expected, self.serve(lambda: mail.log_in(imap, self.SECRET)))
 
+    def test_lost_connection_behind_an_error_for_the_agent_is_logged(self):
+        def lost(request, connect):
+            raise mail.MailError("Both versions may exist.") from TimeoutError(self.SERVER_TEXT)
+
+        with patch("sys.stderr", new_callable=io.StringIO) as log, patch.object(mail, "dispatch", lost):
+            reply = json.loads(serve_bytes([b'{"name":"update_draft","arguments":{}}\n'], Mock()))
+        self.assertEqual(reply["error"], "Both versions may exist.")
+        self.assertEqual(log.getvalue(),
+                         "sendless-mcp: example: update_draft failed: no answer in time (TimeoutError)\n")
+
     def test_request_content_is_never_logged(self):
         for request in (b'{"name": "x\\u001b[2J", "arguments": {"body": "server text"}\n', b"server text\n"):
             with self.subTest(request=request):
@@ -1717,6 +1727,8 @@ class DraftWriteReliabilityTests(unittest.TestCase):
                         self.assertIn("updated" if outcome == "updated" else "revised draft was saved", str(outcome))
                     else:
                         self.assertIn(self.OLD, self.visible(server))
+                        if len(self.visible(server)) > 1:
+                            self.assertRegex(str(outcome), "revision or both|revised draft was saved")
                     if at == commands - 1:
                         self.assertEqual(outcome, "updated")  # Only the logout failed.
 
@@ -1877,6 +1889,24 @@ class DraftWriteReliabilityTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 3)
         with self.assertRaises((OSError, mail.imaplib.IMAP4.abort)):
             imap.noop()
+
+    def test_deadline_holds_when_the_timeout_starts_again_for_each_tls_record(self):
+        # An SSLSocket's sendall sends one record at a time, and each gets the full socket timeout.
+        imap = self.session(self.imap_server(), deadline=30, idle=1)
+        sent = []
+
+        def sendall(data):
+            for start in range(0, len(data), 16_384):
+                sent.append(len(data[start:start + 16_384]))
+                time.sleep(0.02)
+
+        imap.sock = Mock(wraps=imap.sock, sendall=sendall)
+        imap.deadline = time.monotonic() + 0.3
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            imap.send(b"x" * 2_000_000)  # 123 records, about 2.5 s.
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertLess(sum(sent), 1_000_000)
 
     def test_trickling_server_cannot_outlast_the_deadline(self):
         imap = self.session(self.imap_server(trickle=True), deadline=1, idle=0.5)

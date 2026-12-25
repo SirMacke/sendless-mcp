@@ -32,7 +32,9 @@ All notable changes are listed here. The project follows
   (it returns an error with the draft's reference).
 - A connection lost at the end of a call no longer hides the result or the
   error. If it was lost while `update_draft` removed the old version, retrying
-  the same update now finishes the removal instead of being refused.
+  the same update now finishes the removal instead of being refused. If it was
+  lost earlier, once the upload had started, the error says that both versions
+  may be in Drafts and that the same call can be repeated.
 - `list_inbox` no longer fails on an Inbox with more than about 140,000 messages.
 - A malformed recipient such as `bob@`, or a line break character such as U+2028
   in the subject, now gets an error that names the field instead of the generic
