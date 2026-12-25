@@ -214,6 +214,8 @@ def tool_specs():
              "revision would drop them: ask the owner. "
              "Attachments: omit attachments to keep the previous draft's files; pass a list to replace "
              "them, [] to drop them, or a list with keep_attachments true to add to them. "
+             "Images inside the previous draft's formatted (HTML) text are never kept; when files are "
+             "kept, the result lists those images in left_out. "
              "Format: a draft with formatted (HTML) text is revised only with an explicit format, "
              '"links" to rebuild it from body or "plain" to drop the formatting.',
              update_fields, ("draft", "to", "subject", "body"),
@@ -1131,7 +1133,7 @@ def same_content(imap, uid, expected):
 
 
 def embedded_ids(leaves, raw):
-    """The Content-IDs of the images that the draft's HTML text shows in place."""
+    """The Content-IDs that the draft's HTML text refers to."""
     ids = set()
     for headers, start, end in leaves:
         if headers.get_content_type() == "text/html" and headers.get_filename() is None:
@@ -1140,18 +1142,24 @@ def embedded_ids(leaves, raw):
     return ids
 
 
-def is_attachment_part(headers, embedded=()):
-    """Whether this part is a file of the draft that a revision must not lose.
+def is_embedded_image(headers, embedded):
+    """Whether this part is an image inside the draft's HTML text, which a revision replaces.
 
-    Unnamed text/plain and text/html parts are body text. Parts that the HTML
-    body shows through their Content-ID go with that body, which a revision
-    replaces. A Content-ID alone means nothing: some clients give one to every
-    file. Every other part, and any part marked as an attachment, is a file.
+    A Content-ID alone means nothing: some clients give one to every file. The
+    HTML text may also refer to a file that is not an image, such as a PDF.
+    """
+    return (headers.get_content_maintype() == "image" and headers.get_content_disposition() != "attachment"
+            and str(headers.get("Content-ID", "")).strip().strip("<>") in embedded)
+
+
+def is_attachment_part(headers):
+    """Whether this part is a file of the draft rather than its text.
+
+    Unnamed text/plain and text/html parts are body text, unless marked as an
+    attachment. Every other part is a file.
     """
     if headers.get_content_disposition() == "attachment":
         return True
-    if str(headers.get("Content-ID", "")).strip().strip("<>") in embedded:
-        return False
     return headers.get_filename() is not None or headers.get_content_type() not in ("text/plain", "text/html")
 
 
@@ -1190,16 +1198,19 @@ def has_html_body(headers, raw):
 
 
 def previous_attachments(raw):
-    """The files a mail client shows on the draft being replaced, carried over by content."""
-    kept, total = [], 0
+    """The files of the draft being replaced, carried over by content, and the names of images left out."""
+    kept, left_out, total = [], [], 0
     try:
         leaves = mime_leaves(raw, 0, len(raw))
         embedded = embedded_ids(leaves, raw)
         for part, start, end in leaves:
-            if not is_attachment_part(part, embedded):
+            if not is_attachment_part(part):
                 continue
             content_type = part.get_content_type()
             filename = part.get_filename()
+            if is_embedded_image(part, embedded):
+                left_out.append(clean_filename(filename or f"unnamed {content_type}".replace("/", " ")))
+                continue
             if filename is None:
                 filename = "attachment" + (MIME_TYPES.guess_extension(content_type, strict=False) or "")
             filename = clean_filename(filename)
@@ -1212,7 +1223,7 @@ def previous_attachments(raw):
     except (LookupError, UnicodeError, ValueError):
         raise MailError("The previous draft's attachments could not be read. "
                         "Pass attachments to replace them.") from None
-    return kept
+    return kept, left_out
 
 
 def response_code(imap, name):
@@ -1350,7 +1361,7 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
         # Without this, a plain revision would silently drop the draft's links and formatting.
         raise MailError("The draft being revised has formatted (HTML) text. Pass format \"links\" to "
                         "rebuild it with links from body, or format \"plain\" to replace it with plain text.")
-    files = previous_attachments(previous_raw) if keep_attachments and may_have_files else []
+    files, left_out = previous_attachments(previous_raw) if keep_attachments and may_have_files else ([], [])
     for item in attachments or ():
         # Passing a kept file again does not attach it twice.
         if not any((item.filename, item.data) == (other.filename, other.data) for other in files):
@@ -1398,8 +1409,16 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
                          "for example because a mail client saved or sent it. Check Drafts and Sent."}
     else:
         entry = {**entry, "status": "updated", "replaced": draft}
+    notes = [entry["note"]] if "note" in entry else []
+    if left_out:
+        # The names come from the mail, so they stay out of the note's own text.
+        entry["left_out"] = left_out[:ATTACHMENT_COUNT_LIMIT]
+        notes.append(f"Images inside the previous draft's formatted text were left out: {len(left_out)}. "
+                     f"left_out names the first {ATTACHMENT_COUNT_LIMIT} at most. Tell the owner.")
     if not unmarked:
-        entry["note"] = " ".join(filter(None, (entry.get("note"), TRASH_COPY_NOTE)))
+        notes.append(TRASH_COPY_NOTE)
+    if notes:
+        entry["note"] = " ".join(notes)
     return entry
 
 

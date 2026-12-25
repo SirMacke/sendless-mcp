@@ -14,9 +14,10 @@ All notable changes are listed here. The project follows
 ### Fixed
 
 - `update_draft` no longer drops an attachment because it has a Content-ID,
-  which some mail clients give to every file. Only images that the draft's HTML
-  text shows in place are left out. An unnamed text attachment, and a draft that
-  is a single file without text, now also keep their file.
+  which some mail clients give to every file. Only images inside the draft's HTML
+  text are left out, and the result now says so and names them in `left_out`. An
+  unnamed text attachment, and a draft that is a single file without text, now
+  also keep their file.
 
 ## 1.8.0 - 2026-12-18
 

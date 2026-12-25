@@ -1516,13 +1516,14 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
             ("photo.jpg", "image/jpeg", b"\xff\xd8\xff\xe0\x00\x10"),
         ])
 
-    def test_a_content_id_hides_only_files_the_html_text_shows(self):
+    def test_a_content_id_never_hides_a_file(self):
         # Some clients, such as Gmail on the web, give every attachment a Content-ID.
         pdf = b'--B\r\nContent-Type: application/pdf; name="=?'
-        for name, headers, kept in (
-            ("attachment", b"Content-ID: <f_abc123>\r\n", True),
-            ("inline, not shown", b"Content-ID: <f_abc123>\r\n", True),
-            ("inline, shown", b"Content-ID: <logo>\r\n", False),
+        for name, headers in (
+            ("attachment", b"Content-ID: <f_abc123>\r\n"),
+            ("inline, not shown", b"Content-ID: <f_abc123>\r\n"),
+            # Shown or linked by the HTML text, but not an image: the owner would lose the file.
+            ("inline, shown", b"Content-ID: <logo>\r\n"),
         ):
             with self.subTest(name=name):
                 raw = client_draft().replace(pdf, b"--B\r\n" + headers + pdf[5:])
@@ -1530,7 +1531,7 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
                     raw = raw.replace(b"Content-Disposition: attachment;", b"Content-Disposition: inline;")
                 server = self.server(raw=raw)
                 updated = self.update(format="plain")
-                names = ["räkning.pdf", "photo.jpg"] if kept else ["photo.jpg"]
+                names = ["räkning.pdf", "photo.jpg"]
                 self.assertEqual([item["filename"] for item in updated["attachments"]], names)
                 self.assertEqual([item[0] for item in files_of(self.revision(server))], names)
 
@@ -1540,6 +1541,43 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.server(raw=logo.replace(b"cid:logo", url))
                 self.assertEqual(len(self.update(format="plain")["attachments"]), 2)
+
+    def test_a_file_that_the_html_text_links_to_is_kept(self):
+        image = b"--B-rel\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Disposition: inline\r\n"
+        contract = (b'--B-rel\r\nContent-Type: application/pdf; name="contract.pdf"\r\nContent-ID: <logo>\r\n'
+                    b"Content-Disposition: inline\r\n")
+        for markup in (b'<img src="cid:logo">', b'<object data="cid:logo"></object>', b'<a href="cid:logo">x</a>'):
+            for form in ("plain", "links"):
+                with self.subTest(markup=markup, format=form):
+                    raw = client_draft().replace(image, contract).replace(b'<img src="cid:logo">', markup)
+                    server = self.server(raw=raw)
+                    updated = self.update(format=form)
+                    self.assertEqual([item["filename"] for item in updated["attachments"]],
+                                     ["contract.pdf", "räkning.pdf", "photo.jpg"])
+                    self.assertEqual(files_of(self.revision(server))[0][0], "contract.pdf")
+                    self.assertFalse({"note", "left_out"} & updated.keys())
+
+    def test_the_result_names_the_images_that_went_with_the_html_text(self):
+        disposition = b"Content-ID: <logo>\r\nContent-Disposition: inline"
+        named = client_draft().replace(disposition, disposition + b'; filename="logo.png"')
+        for raw, name in ((client_draft(), "unnamed image png"), (named, "logo.png")):
+            with self.subTest(name=name):
+                self.server(raw=raw)
+                updated = self.update(format="plain")
+                self.assertEqual(updated["status"], "updated")
+                self.assertEqual(updated["left_out"], [name])
+                self.assertIn("left out: 1.", updated["note"])
+                self.assertNotIn(name, updated["note"])
+                self.assertNotIn(name, [item["filename"] for item in updated["attachments"]])
+
+        # Many images still give a short result, next to another note.
+        part = named[named.index(b"--B-rel\r\nContent-Type: image/png"):named.index(b"--B-rel--")]
+        server = self.server(raw=named.replace(part, part * 40))
+        server.fail_trash_store = True
+        updated = self.update(format="links")
+        self.assertEqual(updated["left_out"], ["logo.png"] * 10)
+        self.assertIn("left out: 40.", updated["note"])
+        self.assertIn(mail.TRASH_COPY_NOTE, updated["note"])
 
     def test_draft_that_is_only_a_file_keeps_it(self):
         head = draft_bytes().split(b"Content-Type:")[0]
