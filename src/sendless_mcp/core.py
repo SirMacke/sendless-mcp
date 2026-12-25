@@ -82,10 +82,14 @@ HEADER_VALUE_LIMIT = 1_200
 # The email package compares every line with the boundary of every open multipart. Ordinary mail nests about 5 deep.
 NESTING_LIMIT = 20
 # Characters that show nothing but can reorder or disguise the text around them: bidirectional controls,
-# zero-width characters and hidden tags. Arabic, Persian and Indic spelling needs the zero-width (non-)joiners
+# zero-width characters, blank letters, variation selectors and hidden tags. Arabic, Persian and Indic spelling needs the zero-width (non-)joiners
 # U+200C and U+200D, so these are kept directly after a letter of such a script.
-INVISIBLE = re.compile("[\u00ad\u034f\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
-                       "|(?<![\u0620-\u08ff\u0900-\u0dff])[\u200c\u200d]")
+HIDDEN = ("\u00ad\u034f\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0"
+          "\U000e0000-\U000e01ef")
+INVISIBLE = re.compile(f"[{HIDDEN}]|(?<![\u0620-\u08ff\u0900-\u0dff])[\u200c\u200d]")
+VISIBLE = re.compile(f"[^\\s{HIDDEN}\u200c\u200d]")
+# Put before the text of a file that is shown inside the message, so that it does not read as the sender's words.
+FILE_LABEL = "[Text of a file in this message:]\n"
 REF = re.compile(r"([1-9][0-9]{0,9}):([1-9][0-9]{0,9})")
 UID = re.compile(rb"\bUID ([0-9]+)\b", re.IGNORECASE)
 SIZE = re.compile(rb"\bRFC822\.SIZE ([0-9]+)\b")
@@ -93,6 +97,7 @@ MESSAGE_ID = re.compile(r"<[^<>\s@]+@[^<>\s@]+>")
 REPLY_HEADERS = "DELIVERED-TO REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES"
 HEADERS = f"BODY.PEEK[HEADER.FIELDS (FROM TO CC {REPLY_HEADERS})]"
 SEARCH_HEADERS = f"BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC {REPLY_HEADERS})]"
+ADDRESS_HEADERS = frozenset(("from", "sender", "to", "cc", "bcc", "reply-to", "delivered-to"))
 FOLDER_ROLES = {"sent": rb"\sent", "drafts": rb"\drafts"}
 # Trash is used only as update_draft's copy target, never as a reference scope.
 SPECIAL_USE = {**FOLDER_ROLES, "trash": rb"\trash"}
@@ -140,7 +145,11 @@ class ReadMessage(EmailMessage):
             return "application/octet-stream"
         # The parsed header leaves out comments, which the inherited method keeps: "text/plain (comment)".
         header = self["Content-Type"]
-        return super().get_content_type() if header is None else header.content_type.lower()
+        if header is None:
+            return super().get_content_type()
+        # It calls every type it cannot read text/plain, also "message/rfc822 name=x.eml", where a semicolon is missing.
+        stated = MIME_TOKEN.match(str(header).strip().lower())
+        return stated[0] if stated else header.content_type.lower()
 
 
 class ReadPolicy(policy.EmailPolicy):
@@ -166,6 +175,9 @@ class ReadPolicy(policy.EmailPolicy):
         return self.parsed[key]
 
     def parse_header(self, name, value):
+        if len(value) > HEADER_VALUE_LIMIT and name.lower() in ADDRESS_HEADERS:
+            # A cut inside a comment would hide the rest of the address: "a@example.com (long comment) .example.org".
+            value = without_comments(value)
         value = cut_header(value)
         try:
             return super().header_fetch_parse(name, value)
@@ -176,6 +188,22 @@ class ReadPolicy(policy.EmailPolicy):
                 return super().header_fetch_parse(name, token[1] if token else "")
             text = value.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
             return re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
+
+
+def without_comments(value):
+    """An address header without its comments and extra white space, which are no part of an address."""
+    kept, depth, quoted = [], 0, False
+    for token in re.findall(r'\\.|[^\\"()]+|.', value, re.DOTALL):
+        if token == '"' and not depth:
+            quoted = not quoted
+        elif token == "(" and not quoted:
+            depth += 1
+        elif token == ")" and not quoted and depth:
+            depth -= 1
+            continue
+        if not depth:
+            kept.append(token)
+    return re.sub(r"\s+", " ", "".join(kept))
 
 
 def cut_header(value):
@@ -731,7 +759,10 @@ def shown_texts(part):
         return [(None, "")]
     content_type = part.get_content_type()
     if part.get_content_maintype() != "multipart":
-        return [(content_type, part_text(part))] if content_type in ("text/plain", "text/html") else []
+        if content_type not in ("text/plain", "text/html"):
+            return []
+        text = part_text(part)
+        return [(content_type, FILE_LABEL + text if part.get_filename() and VISIBLE.search(text) else text)]
     if not part.is_multipart():
         return [(None, "")]
     children = part.get_payload()
@@ -740,7 +771,7 @@ def shown_texts(part):
         return shown_texts(next((child for child in children if start and child["Content-ID"] == start), children[0]))
     if content_type == "multipart/alternative":
         versions = [texts for texts in map(shown_texts, children) if texts]
-        filled = [texts for texts in versions if any(text.strip() for _, text in texts)]
+        filled = [texts for texts in versions if any(VISIBLE.search(text) for _, text in texts)]
         plain = [texts for texts in filled if all(kind == "text/plain" for kind, _ in texts)]
         unread = [texts for texts in versions if any(kind is None for kind, _ in texts)]
         return next(iter(plain or filled or unread or versions), [])
@@ -753,8 +784,10 @@ def message_body(mail):
     kinds = [kind for kind, _ in texts]
     # HTML if any of it is, so that the reader expects markup.
     content_type = next((kind for kind in ("text/html", "text/plain") if kind in kinds), None)
-    filled = [text for _, text in texts if text.strip()]
-    return content_type, "\n\n".join(filled or [text for _, text in texts[:1]]), None not in kinds
+    filled = [text for _, text in texts if VISIBLE.search(text)] or [text for _, text in texts[:1]]
+    # Some mail clients name the message text itself, so the first text needs no label.
+    filled[:1] = [text.removeprefix(FILE_LABEL) for text in filled[:1]]
+    return content_type, "\n\n".join(filled), None not in kinds
 
 
 def read_message(imap, message):

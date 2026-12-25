@@ -13,7 +13,8 @@ All notable changes are listed here. The project follows
   header is now shown as it was sent, with control characters removed.
 - A long header can no longer hold the broker for seconds or minutes. Headers
   are cut to 1,200 characters before they are parsed instead of after, and are
-  listed in `truncated_headers` as before.
+  listed in `truncated_headers` as before. Comments in a long address header are
+  removed first, so that a cut inside one cannot show another domain.
 - Deeply nested parts can no longer hold the broker for many seconds. Parts
   more than 20 levels deep are not opened, and `truncated` is `true` if that
   leaves text out.
@@ -27,10 +28,12 @@ All notable changes are listed here. The project follows
   `truncated: false`: text after an attachment, an HTML body followed by a
   plain-text footer, and the HTML version when the plain one is blank. Text
   parts are joined with an empty line, and `content_type` is `text/html` if any
-  of them is HTML. Inline text with a file name is now shown with the rest.
+  of them is HTML. Inline text with a file name is now shown with the rest,
+  after the line `[Text of a file in this message:]` unless it comes first.
   Attachments and forwarded messages are still left out.
 - `read_message` returns the text of a part whose `Content-Type` has a comment,
-  such as `text/plain (comment)`. The body was empty before.
+  such as `text/plain (comment)`. The body was empty before. A type with a missing
+  semicolon, such as `message/rfc822 name=x.eml`, is still not taken for text.
 
 ## 1.8.0 - 2026-12-18
 

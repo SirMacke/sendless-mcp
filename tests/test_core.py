@@ -512,8 +512,9 @@ class HostileMailTests(unittest.TestCase):
         self.assertEqual(entry["to"], "")
 
     def test_invisible_characters_are_removed_from_raw_and_decoded_headers(self):
-        # Right-to-left override, isolate, zero-width space, word joiner, byte order mark, a hidden tag, zero-width joiner.
-        for hidden in "\u202e\u2066\u200b\u2060\ufeff\U000e0041\u200d":
+        # Right-to-left override, isolate, zero-width space, word joiner, byte order mark, a hidden tag, zero-width joiner,
+        # blank Hangul letter, variation selector.
+        for hidden in "\u202e\u2066\u200b\u2060\ufeff\U000e0041\u200d\u3164\U000e0101":
             with self.subTest(hidden=hex(ord(hidden))):
                 name = f"Pay{hidden}Pal".encode()
                 encoded = b"=?utf-8?b?" + base64.b64encode(name) + b"?="
@@ -542,6 +543,18 @@ class HostileMailTests(unittest.TestCase):
         [entry] = self.fetch("list_inbox", b"From: " + b'"" ' * 16_000 + b"\r\nSubject: long\r\n\r\n")
         self.assertLess(time.process_time() - started, 3)
         self.assertEqual((entry["subject"], entry["truncated_headers"]), ("long", ["from"]))
+
+    def test_a_long_comment_does_not_hide_the_rest_of_an_address(self):
+        for size in (10, 1_300, 40_000):
+            with self.subTest(size=size):
+                raw = b"From: Boss <boss@example.com (" + b"a" * size + b") .evil.example>\r\n\r\n"
+                [entry] = self.fetch("list_inbox", raw)
+                self.assertRegex(entry["from"], r"example\.com\s*\.evil\.example")
+        # Parentheses in quotes are no comment.
+        raw = b'From: "Boss (a) \\" (b" <a@example.org> (' + b"a" * 1_300 + b")\r\n\r\n"
+        [entry] = self.fetch("list_inbox", raw)
+        self.assertIn("(b", entry["from"])
+        self.assertIn("<a@example.org>", entry["from"])
 
     def test_a_long_recipient_list_is_still_decoded_and_marked_as_cut(self):
         person = "=?utf-8?q?=C3=85sa?= <asa{}@example.org>"
@@ -638,6 +651,12 @@ class MessageBodyTests(unittest.TestCase):
         self.assertEqual(self.body(b"mixed", self.HTML + b"<p>1</p>", self.PDF, self.HTML + b"<p>2</p>"),
                          ("text/html", "<p>1</p>\n\n<p>2</p>"))
 
+    def test_a_type_without_a_semicolon_is_not_taken_for_text(self):
+        for header in (b"message/rfc822 name=x.eml", b"application/octet-stream name=x.txt"):
+            with self.subTest(header=header):
+                part = b"Content-Type: " + header + b"\n\nFrom: a@example.org\n\nforwarded"
+                self.assertEqual(self.body(b"mixed", self.PLAIN + b"mine", part), ("text/plain", "mine"))
+
     def test_a_plain_footer_does_not_replace_an_html_body(self):
         self.assertEqual(self.body(b"mixed", self.HTML + b"<p>Offer</p>", self.PLAIN + b"list footer"),
                          ("text/html", "<p>Offer</p>\n\nlist footer"))
@@ -645,6 +664,8 @@ class MessageBodyTests(unittest.TestCase):
     def test_a_blank_plain_version_gives_way_to_html(self):
         self.assertEqual(self.body(b"alternative", self.PLAIN + b" ", self.HTML + b"<p>Real</p>"),
                          ("text/html", "<p>Real</p>"))
+        self.assertEqual(self.body(b"alternative", self.PLAIN + b"\xe2\x80\x8b", self.HTML + b"<p>Real</p>")[1],
+                         "<p>Real</p>")
         related = self.multipart(b"related", self.HTML + b"<p>Real</p>", b"Content-Type: image/png\n\nx")
         self.assertEqual(self.body(b"alternative", self.PLAIN + b"\n", related), ("text/html", "<p>Real</p>"))
 
@@ -660,7 +681,7 @@ class MessageBodyTests(unittest.TestCase):
             with self.subTest(headers=headers):
                 pay, footer = headers + b"\nPAY 100 EUR", self.PLAIN + b"footer"
                 self.assertEqual(self.body(b"mixed", pay, footer), ("text/plain", "PAY 100 EUR\n\nfooter"))
-                self.assertEqual(self.body(b"mixed", footer, pay), ("text/plain", "footer\n\nPAY 100 EUR"))
+                self.assertEqual(self.body(b"mixed", footer, pay), ("text/plain", "footer\n\n" + mail.FILE_LABEL + "PAY 100 EUR"))
 
     def test_a_content_type_with_a_comment_is_read(self):
         for value in (b"text/plain (comment); charset=us-ascii", b"(comment) text/plain", b"text/plain charset=us-ascii"):
