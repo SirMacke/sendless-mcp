@@ -79,6 +79,13 @@ for _ext, _type in {
 MIME_TOKEN = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}")
 TEXT_LIMIT = 30_000
 HEADER_VALUE_LIMIT = 1_200
+# The email package compares every line with the boundary of every open multipart. Ordinary mail nests about 5 deep.
+NESTING_LIMIT = 20
+# Characters that show nothing but can reorder or disguise the text around them: bidirectional controls,
+# zero-width characters and hidden tags. Arabic, Persian and Indic spelling needs the zero-width (non-)joiners
+# U+200C and U+200D, so these are kept directly after a letter of such a script.
+INVISIBLE = re.compile("[\u00ad\u034f\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
+                       "|(?<![\u0620-\u08ff\u0900-\u0dff])[\u200c\u200d]")
 REF = re.compile(r"([1-9][0-9]{0,9}):([1-9][0-9]{0,9})")
 UID = re.compile(rb"\bUID ([0-9]+)\b", re.IGNORECASE)
 SIZE = re.compile(rb"\bRFC822\.SIZE ([0-9]+)\b")
@@ -114,6 +121,28 @@ class DraftWirePolicy(policy.EmailPolicy):
 DRAFT_WIRE_POLICY = DraftWirePolicy(linesep="\r\n")
 
 
+class ReadMessage(EmailMessage):
+    """A message or part from strangers. A part more than NESTING_LIMIT deep is never split into parts."""
+
+    depth = 0
+
+    def attach(self, payload):
+        payload.depth = self.depth + 1
+        super().attach(payload)
+
+    @property
+    def too_deep(self):
+        return self.depth > NESTING_LIMIT
+
+    def get_content_type(self):
+        # The parser asks this to decide whether to split a part.
+        if self.too_deep:
+            return "application/octet-stream"
+        # The parsed header leaves out comments, which the inherited method keeps: "text/plain (comment)".
+        header = self["Content-Type"]
+        return super().get_content_type() if header is None else header.content_type.lower()
+
+
 class ReadPolicy(policy.EmailPolicy):
     """policy.default for mail from strangers: no header may raise or stall the broker.
 
@@ -123,6 +152,8 @@ class ReadPolicy(policy.EmailPolicy):
     that still fails is returned as text. Results are kept so that a MIME header
     is parsed once, so make a new instance for each call.
     """
+
+    message_factory = ReadMessage
 
     def __init__(self):
         super().__init__()
@@ -603,7 +634,7 @@ def describe(message, ref, scope="inbox"):
     entry = {"message": ref}
     truncated = []
     for field in fields:
-        original = str(message.get(field, ""))
+        original = INVISIBLE.sub("", str(message.get(field, "")))
         raw = next((value for name, value in message.raw_items() if name.lower() == field.lower()), "")
         value = original[:HEADER_VALUE_LIMIT]
         value = value.encode("utf-8", errors="replace").decode("utf-8")
@@ -691,11 +722,13 @@ def part_text(part):
 def shown_texts(part):
     """The (content type, text) pairs that a mail client shows as the message, in order.
 
-    A multipart that could not be split into parts gives (None, ""), so that
-    read_message can report that text is missing.
+    A multipart that could not be split into parts, or a part nested too deep,
+    gives (None, ""), so that read_message can report that text is missing.
     """
     if part.is_attachment():
         return []
+    if part.too_deep:
+        return [(None, "")]
     content_type = part.get_content_type()
     if part.get_content_maintype() != "multipart":
         return [(content_type, part_text(part))] if content_type in ("text/plain", "text/html") else []
@@ -709,13 +742,9 @@ def shown_texts(part):
         versions = [texts for texts in map(shown_texts, children) if texts]
         filled = [texts for texts in versions if any(text.strip() for _, text in texts)]
         plain = [texts for texts in filled if all(kind == "text/plain" for kind, _ in texts)]
-        return next(iter(plain or filled or versions), [])
-    # Named text is a file, like an attachment. It is shown only when there is no other text.
-    unnamed, named = [], []
-    for child in children:
-        is_file = child.get_content_maintype() != "multipart" and child.get_filename() is not None
-        (named if is_file else unnamed).extend(shown_texts(child))
-    return unnamed if any(text.strip() for _, text in unnamed) else named + unnamed
+        unread = [texts for texts in versions if any(kind is None for kind, _ in texts)]
+        return next(iter(plain or filled or unread or versions), [])
+    return [text for child in children for text in shown_texts(child)]
 
 
 def message_body(mail):
@@ -737,7 +766,7 @@ def read_message(imap, message):
         mail = parser.parsebytes(raw)
         content_type, body, complete = message_body(mail)
     except Exception:
-        # For example a RecursionError from deep nesting. The headers can still be read.
+        # The headers can still be read.
         mail = parser.parsebytes(raw, headersonly=True)
         content_type, body, complete = None, "", False
     size = SIZE.search(metadata)
