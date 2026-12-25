@@ -60,6 +60,14 @@ READ_TIMEOUT = 3
 REQUEST_DEADLINE = 30
 RESPONSE_DEADLINE = 10
 DRAFT_CALL_TIMEOUT = 180  # A draft write may append and read back about 29 MB.
+# One idle wait for the IMAP server, except during an upload: the limit would
+# cover all of it, however steady, and so refuse large drafts on ordinary uplinks.
+IMAP_TIMEOUT = 8
+# Everything between connecting to the IMAP server and logging out. With the
+# response, this ends before the client's DRAFT_CALL_TIMEOUT, so the agent hears
+# the outcome of a slow draft write.
+SESSION_DEADLINE = 160
+IMAP_LINE_LIMIT = 1_000_000  # As in imaplib.
 # A request line longer than REQUEST_LIMIT may only be long because of base64 data,
 # which has none of these characters. Capping them keeps json.loads at a few MiB.
 JSON_STRUCTURE = (b"{", b"[", b",", b'"')
@@ -435,9 +443,9 @@ def write_line(stream, value):
 class DeadlineReader(io.RawIOBase):
     """Socket reads that stop at an overall deadline, not just per read."""
 
-    def __init__(self, sock, deadline):
+    def __init__(self, sock, deadline, idle=READ_TIMEOUT):
         super().__init__()
-        self.sock, self.deadline = sock, deadline
+        self.sock, self.deadline, self.idle = sock, deadline, idle
 
     def readable(self):
         return True
@@ -445,9 +453,61 @@ class DeadlineReader(io.RawIOBase):
     def readinto(self, buffer):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("The request was not received in time.")
-        self.sock.settimeout(min(READ_TIMEOUT, remaining))
-        return self.sock.recv_into(buffer)
+            raise TimeoutError("The data was not received in time.")
+        self.sock.settimeout(min(self.idle, remaining))
+        try:
+            return self.sock.recv_into(buffer)
+        except TimeoutError:
+            self.deadline = 0  # A late answer must not be read as the answer to a later request.
+            raise
+
+
+class SessionLimits:
+    """Mixin for an imaplib class: one deadline for the whole session, and a short limit on idle waits."""
+
+    def __init__(self, *args, **options):
+        self.deadline = time.monotonic() + SESSION_DEADLINE
+        super().__init__(*args, timeout=IMAP_TIMEOUT, **options)
+
+    def open(self, *args, **options):
+        super().open(*args, **options)
+        self.reader = io.BufferedReader(DeadlineReader(self.sock, self.deadline, IMAP_TIMEOUT), 65_536)
+
+    def read(self, size):
+        # In pieces, so that the size a server claims is not allocated up front.
+        parts = []
+        while size > 0 and (data := self.reader.read(min(size, 1_048_576))):
+            parts.append(data)
+            size -= len(data)
+        return b"".join(parts)
+
+    def readline(self):
+        line = self.reader.readline(IMAP_LINE_LIMIT + 1)
+        if len(line) > IMAP_LINE_LIMIT:
+            raise self.error("line too long")
+        return line
+
+    def send(self, data):
+        with memoryview(data) as view:
+            for start in range(0, len(view), 1_048_576):
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("The data was not sent in time.")
+                self.sock.settimeout(min(self.reader.raw.idle, remaining))
+                super().send(view[start:start + 1_048_576])
+
+    def append(self, *args):
+        """Only the session's deadline limits an upload and the waits around it."""
+        limits = self.reader.raw
+        idle, limits.idle = limits.idle, SESSION_DEADLINE
+        try:
+            return super().append(*args)
+        finally:
+            limits.idle = idle
+
+
+class ImapSession(SessionLimits, imaplib.IMAP4_SSL):
+    """The broker's IMAP connection."""
 
 
 def valid_ref(value, scope="inbox"):
@@ -956,14 +1016,26 @@ def with_attachments(entry, attachments):
     return {**entry, "attachments": attachment_summary(attachments)} if attachments else entry
 
 
+def append_draft(imap, drafts, wire):
+    """The only IMAP APPEND path: one unsent draft."""
+    result(imap.append(drafts, r"(\Draft)", None, wire))
+
+
 def save_draft(imap, to, subject, body, reply_to=None, from_address=None, attachments=(), format=None):
     wire, message_id, sender = compose_draft(imap, to, subject, body, reply_to, from_address, attachments, format)
     drafts = special_folder(imap, "drafts")
-    result(imap.select(drafts, readonly=True))
-    existing = result(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"'))
-    if existing and existing[0]:
-        return with_attachments({"status": "already_saved", "message_id": message_id, "from": sender}, attachments)
-    result(imap.append(drafts, r"(\Draft)", None, wire))
+    validity = select_folder(imap, drafts)
+    # Without DRAFT, so a server that does not keep the flag cannot cause a second copy.
+    existing = matching_drafts(imap, message_id, "UNDELETED")
+    if existing:
+        # Some mail clients keep the Message-ID when a person edits a draft, so compare the content.
+        expected = draft_content(wire)
+        if any(same_content(imap, uid, expected) for uid in existing):
+            return with_attachments({"status": "already_saved", "message_id": message_id, "from": sender}, attachments)
+        ref = f"{MAILBOX.key}:drafts:{validity}:{max(existing, key=int)}"
+        raise MailError(f"Not saved. Draft {ref} was first saved from this same call but now has different content "
+                        "or recipients, for example because the owner edited it. Read it before you go on.")
+    append_draft(imap, drafts, wire)
     return with_attachments({"status": "saved", "message_id": message_id, "from": sender}, attachments)
 
 
@@ -979,8 +1051,9 @@ def draft_state(imap, uid):
     return None
 
 
-def matching_drafts(imap, message_id):
-    ids = result(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"', "DRAFT", "UNDELETED"))
+def matching_drafts(imap, message_id, *flags):
+    flags = flags or ("DRAFT", "UNDELETED")
+    ids = result(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"', *flags))
     ids = ids[0].split() if ids and ids[0] else []
     if any(not uid.isdigit() for uid in ids):
         raise MailError("The IMAP server returned an invalid message list.")
@@ -1069,6 +1142,18 @@ def leaf_bytes(headers, raw, start, end):
     raise ValueError("unknown transfer encoding")
 
 
+def header_addresses(message, field):
+    """The addresses in one field, or ValueError if it cannot be read as an address list."""
+    try:
+        headers = message.get_all(field, [])
+    except Exception:  # The email package raises several unrelated types on malformed addresses.
+        raise ValueError("unreadable address header") from None
+    # With this defect, addresses may hold only the first of several, as in "a@example.com; b@example.com".
+    if any(isinstance(defect, InvalidHeaderDefect) for header in headers for defect in header.defects):
+        raise ValueError("not a plain address list")
+    return [str(address.addr_spec).lower() for header in headers for address in header.addresses]
+
+
 def draft_content(raw):
     """Fields that define a draft's content, compared after an IMAP round trip."""
     header_end, body_start = split_headers(raw, 0, len(raw))
@@ -1101,12 +1186,12 @@ def draft_content(raw):
         return None
     if body is None:
         return None
-
-    def addresses(field):
-        return [str(address.addr_spec).lower() for header in message.get_all(field, [])
-                for address in getattr(header, "addresses", ())]
+    try:
+        addresses = [header_addresses(message, field) for field in ("From", "To", "Cc", "Bcc", "Reply-To")]
+    except ValueError:
+        return None
     return (
-        addresses("From"), addresses("To"), addresses("Cc"), addresses("Bcc"),
+        *addresses,
         str(message.get("Subject", "")),
         MESSAGE_ID.findall(str(message.get("In-Reply-To", ""))),
         MESSAGE_ID.findall(str(message.get("References", ""))),
@@ -1169,12 +1254,9 @@ def refuse_dropped_recipients(headers):
     present = {name.lower() for name, value in headers.raw_items() if str(value).strip()}
     dropped = [name for name in ("Cc", "Bcc", "Reply-To") if name.lower() in present]
     try:
-        to = headers.get_all("To", [])
-        if any(isinstance(defect, InvalidHeaderDefect) for header in to for defect in header.defects):
-            raise ValueError("not a plain address list")
-        if sum(len(header.addresses) for header in to) > 1:
+        if len(header_addresses(headers, "To")) > 1:
             dropped.append("more than one To recipient")
-    except Exception:  # The email package raises several unrelated types on malformed addresses.
+    except ValueError:
         dropped.append("an unreadable To line")
     if dropped:
         raise MailError(f"The draft being revised has {', '.join(dropped)}. A revision would drop that. "
@@ -1327,8 +1409,9 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
     before = draft_state(imap, uid)
     if before is None:
         raise MailError("The draft is no longer in Drafts. Search Drafts again before revising it.")
-    if rb"\draft" not in before[0] or rb"\deleted" in before[0]:
-        raise MailError("Only an unsent draft carrying the Draft flag can be revised.")
+    not_a_draft = MailError("Only an unsent draft carrying the Draft flag can be revised.")
+    if rb"\draft" not in before[0]:
+        raise not_a_draft
     _, raw = fetch_message(imap, uid, "BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC REPLY-TO MESSAGE-ID IN-REPLY-TO "
                                       "CONTENT-TYPE CONTENT-DISPOSITION)]")
     previous = BytesParser(policy=policy.default).parsebytes(raw)
@@ -1382,24 +1465,40 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
             raise MailError("Another draft already uses this revision's Message-ID with different content. "
                             "Read Drafts again and revise that draft instead.")
         reuse.append(other)
+    if rb"\deleted" in before[0]:
+        # Either the owner deleted this draft, or an earlier call saved this exact revision and lost
+        # its connection before the removal was done. Only the second is finished here, from the
+        # start, so that the Trash copy does not carry the Deleted flag.
+        if not reuse:
+            raise not_a_draft
+        clear_deleted(imap, uid)
+        before = draft_state(imap, uid)
+        if before is None or rb"\deleted" in before[0]:
+            raise not_a_draft
     unmarked = copy_draft_to_trash(imap, uid, trash, before[1])
-    if not reuse:
-        response_code(imap, "APPENDUID")  # Discard any stale response code.
-        result(imap.append(drafts, r"(\Draft)", None, wire))
-        code = response_code(imap, "APPENDUID")
-        if len(code) != 2 or code[0].decode("ascii", "replace") != validity or not code[1].isdigit():
+    try:
+        if not reuse:
+            response_code(imap, "APPENDUID")  # Discard any stale response code.
+            append_draft(imap, drafts, wire)
+            code = response_code(imap, "APPENDUID")
+            if len(code) != 2 or code[0].decode("ascii", "replace") != validity or not code[1].isdigit():
+                raise MailError("The IMAP server did not confirm the revised draft. "
+                                "The previous draft was left in place.")
+            reuse = [code[1].decode("ascii")]
+        if select_folder(imap, drafts, readonly=False) != validity:
+            raise MailError("The Drafts folder changed during the revision. Both versions may remain.")
+        found = set(matching_drafts(imap, message_id))
+        del wire
+        saved = [value for value in reuse if value in found and value != uid and same_content(imap, value, expected)]
+        if not saved:
             raise MailError("The IMAP server did not confirm the revised draft. The previous draft was left in place.")
-        reuse = [code[1].decode("ascii")]
-    if select_folder(imap, drafts, readonly=False) != validity:
-        raise MailError("The Drafts folder changed during the revision. Both versions may remain.")
-    found = set(matching_drafts(imap, message_id))
-    del wire
-    saved = [value for value in reuse if value in found and value != uid and same_content(imap, value, expected)]
-    if not saved:
-        raise MailError("The IMAP server did not confirm the revised draft. The previous draft was left in place.")
-    entry = with_attachments({"draft": f"{MAILBOX.key}:drafts:{validity}:{max(saved, key=int)}",
-                              "message_id": message_id, "from": sender}, files)
-    outcome = remove_replaced_draft(imap, uid, before)
+        entry = with_attachments({"draft": f"{MAILBOX.key}:drafts:{validity}:{max(saved, key=int)}",
+                                  "message_id": message_id, "from": sender}, files)
+        outcome = remove_replaced_draft(imap, uid, before)
+    except (OSError, imaplib.IMAP4.abort) as error:
+        raise MailError("The connection to the IMAP server failed during the revision. Drafts may hold the "
+                        "previous draft, the revision or both. Call update_draft again with the same arguments "
+                        "to finish.") from error
     if outcome == "changed":
         entry = {**entry, "status": "saved_previous_kept", "previous": draft,
                  "note": "The previous draft changed during the revision, so both versions are in Drafts."}
@@ -1430,6 +1529,17 @@ OPERATIONS = {
 }
 
 
+def end_session(imap):
+    """Log out. A failure here must not replace the call's result or its error."""
+    try:
+        imap.logout()  # Marks the connection as logged out first, so leaving its with block does nothing more.
+    except Exception:
+        try:
+            imap.shutdown()
+        except Exception:
+            pass
+
+
 def dispatch(request, connect):
     if not isinstance(request, dict) or request.keys() != {"name", "arguments"}:
         raise MailError("Invalid mail request.")
@@ -1442,7 +1552,10 @@ def dispatch(request, connect):
         # Replacing the base64 text in place frees it before the IMAP work.
         args["attachments"] = decode_attachments(args["attachments"])
     with connect() as imap:
-        return OPERATIONS[name](imap, **args)
+        try:
+            return OPERATIONS[name](imap, **args)
+        finally:
+            end_session(imap)
 
 
 def serve_client(client, connect):
@@ -1474,7 +1587,7 @@ def broker():
     tls = ssl.create_default_context()
 
     def connect():
-        imap = imaplib.IMAP4_SSL(MAILBOX.imap_host, MAILBOX.imap_port, ssl_context=tls, timeout=8)
+        imap = ImapSession(MAILBOX.imap_host, MAILBOX.imap_port, ssl_context=tls)
         try:
             imap.login(MAILBOX.username, credential)
         except Exception:

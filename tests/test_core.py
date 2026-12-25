@@ -36,6 +36,15 @@ MAILBOXES = FIXTURE.mailboxes
 mail.use(FIXTURE, "example", client=False)
 
 
+def stored_draft(raw):
+    """A UID command handler for a Drafts folder that holds only this message, as UID 42."""
+    def uid(command, *args):
+        if command == "SEARCH":
+            return ("OK", [b"42"])
+        return ("OK", [(b"1 (UID 42 RFC822.SIZE %d BODY[]<0> {%d}" % (len(raw), len(raw)), raw), b")"])
+    return uid
+
+
 class MailBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.imap = Mock()
@@ -128,10 +137,11 @@ class MailBoundaryTests(unittest.TestCase):
             b'(\\HasNoChildren \\Sent) "/" "Sent"',
             b'(\\HasNoChildren \\Drafts) "/" "Drafts"',
         ])
-        self.imap.uid.side_effect = [("OK", [b""]), ("OK", [b"42"])]
+        self.imap.uid.return_value = ("OK", [b""])
         self.imap.append.return_value = ("OK", [b"saved"])
         args = {"to": "test@example.com", "subject": "Fixture", "body": "Reply text"}
         saved = self.run_tool("save_draft", **args)
+        self.imap.uid.side_effect = stored_draft(self.imap.append.call_args.args[3])
         duplicate = self.run_tool("save_draft", **args)
         self.assertEqual(saved["message_id"], duplicate["message_id"])
         self.assertEqual((saved["status"], duplicate["status"]), ("saved", "already_saved"))
@@ -516,6 +526,9 @@ class FakeDraftsImap:
         self.fail_trash_seen = False
         self.copy_size = None
 
+    def logout(self):
+        return ("BYE", [None])
+
     @staticmethod
     def message(raw, *flags):
         return {"flags": set(flags), "raw": raw}
@@ -587,12 +600,14 @@ class FakeDraftsImap:
             if criteria[:1] == ("UID",):
                 found = [uid for uid in box if uid == int(criteria[1])]
             else:
-                self.assertion(criteria[:2] == ("HEADER", "Message-ID") and criteria[3:] == ("DRAFT", "UNDELETED"))
+                self.assertion(criteria[:2] == ("HEADER", "Message-ID")
+                               and criteria[3:] in (("DRAFT", "UNDELETED"), ("UNDELETED",)))
                 wanted = criteria[2].strip('"')
                 found = [
                     uid for uid, item in box.items()
                     if wanted in str(BytesParser(policy=policy.default).parsebytes(item["raw"])["Message-ID"])
-                    and rb"\Draft" in item["flags"] and rb"\Deleted" not in item["flags"]
+                    and (rb"\Draft" in item["flags"] or "DRAFT" not in criteria)
+                    and rb"\Deleted" not in item["flags"]
                 ]
             return ("OK", [b" ".join(str(uid).encode("ascii") for uid in found)])
         if command == "COPY":
@@ -630,6 +645,42 @@ class FakeDraftsImap:
     def assertion(condition):
         if not condition:
             raise AssertionError("Unexpected IMAP search.")
+
+
+class LostConnection:
+    """One connection to a FakeDraftsImap that breaks at the given command.
+
+    The server may (after=True) or may not have carried out that command. As
+    with imaplib, every later command fails too, and leaving the with block logs
+    out unless logout was already tried.
+    """
+
+    def __init__(self, server, at=None, after=False):
+        self.server, self.at, self.after = server, at, after
+        self.commands, self.state = 0, "AUTH"
+        self.response, self.shutdown = server.response, Mock()
+
+    def __getattr__(self, name):
+        def command(*args, **options):
+            index = self.commands
+            self.commands += 1
+            if self.at is not None and index >= self.at:
+                if index == self.at and self.after:
+                    getattr(self.server, name)(*args, **options)
+                raise mail.imaplib.IMAP4.abort("socket error: EOF")
+            return getattr(self.server, name)(*args, **options)
+        return command
+
+    def logout(self):
+        self.state = "LOGOUT"
+        return self.__getattr__("logout")()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        if self.state != "LOGOUT":
+            self.logout()
 
 
 def draft_bytes(to="buyer@example.com", subject="Fixture", body="First text", sender="contact@example.org",
@@ -1384,8 +1435,8 @@ class AttachmentDraftTests(unittest.TestCase):
 
     def test_attachment_drafts_deduplicate_by_content(self):
         files = (("offer.pdf", b"%PDF one"), ("terms.pdf", b"%PDF two"))
-        first, _ = self.save(*files)
-        self.imap.uid.return_value = ("OK", [b"42"])
+        first, appended = self.save(*files)
+        self.imap.uid.side_effect = stored_draft(appended[3])
         again = self.run_tool("save_draft", to="buyer@example.com", subject="Offer", body="See attached.",
                               attachments=wire_items(*files))
         self.assertEqual((again["status"], again["message_id"]), ("already_saved", first["message_id"]))
@@ -1470,6 +1521,229 @@ def client_draft(sender="contact@example.org", message_id="<client-draft@example
         "/9j/4AAQ\r\n"
         "--B--\r\n"
     ).encode("ascii")
+
+
+class DraftWriteReliabilityTests(unittest.TestCase):
+    """What the agent hears, and what the folders hold, when a draft write is cut short."""
+
+    ARGS = UpdateDraftTests.ARGS
+    OLD = draft_bytes()
+
+    def call(self, server, name="update_draft", at=None, after=False, **args):
+        self.connection = LostConnection(server, at, after)
+        args = {**({"draft": UpdateDraftTests.REF} if name == "update_draft" else {}), **self.ARGS, **args}
+        return mail.dispatch({"name": name, "arguments": args}, lambda: self.connection)
+
+    def server(self, *drafts):
+        return FakeDraftsImap({42 + index: FakeDraftsImap.message(raw, *flags)
+                               for index, (raw, *flags) in enumerate(drafts)})
+
+    def visible(self, server):
+        return [item["raw"] for item in server.folders['"Drafts"'].values() if rb"\Deleted" not in item["flags"]]
+
+    def body(self, raw):
+        return parse(raw).get_content().replace("\r\n", "\n").strip()
+
+    def test_revision_cut_off_at_any_command_loses_nothing_and_can_be_retried(self):
+        self.call(self.server((self.OLD, rb"\Draft")))
+        commands = self.connection.commands
+        self.assertGreater(commands, 15)
+        for at in range(commands):
+            for after in (False, True):
+                with self.subTest(at=at, after=after):
+                    server = self.server((self.OLD, rb"\Draft"))
+                    try:
+                        outcome = self.call(server, at=at, after=after)["status"]
+                    except (mail.MailError, mail.imaplib.IMAP4.abort) as error:
+                        outcome = error
+                    drafts, trash = server.folders['"Drafts"'], server.folders['"Trash"']
+                    if 42 not in drafts or rb"\Deleted" in drafts[42]["flags"]:
+                        # Marked or removed only with the revision saved, a backup in Trash, and the agent told so.
+                        self.assertEqual([self.body(raw) for raw in self.visible(server)], [self.ARGS["body"]])
+                        self.assertEqual([item["raw"] for item in trash.values()], [self.OLD])
+                        self.assertIn("updated" if outcome == "updated" else "revised draft was saved", str(outcome))
+                    else:
+                        self.assertIn(self.OLD, self.visible(server))
+                        if len(self.visible(server)) > 1:
+                            self.assertRegex(str(outcome), "revision or both|revised draft was saved")
+                    if at == commands - 1:
+                        self.assertEqual(outcome, "updated")  # Only the logout failed.
+
+                    if 42 in drafts:
+                        self.assertEqual(self.call(server)["status"], "updated")
+                    else:
+                        with self.assertRaisesRegex(mail.MailError, "no longer in Drafts"):
+                            self.call(server)
+                    self.assertEqual([self.body(item["raw"]) for item in drafts.values()], [self.ARGS["body"]])
+                    self.assertEqual({item["raw"] for item in trash.values()}, {self.OLD})
+                    self.assertFalse([item for item in trash.values() if rb"\Deleted" in item["flags"]])
+
+    def test_save_cut_off_at_any_command_ends_in_one_draft_after_a_retry(self):
+        self.call(self.server(), "save_draft")
+        commands = self.connection.commands
+        for at in range(commands):
+            for after in (False, True):
+                with self.subTest(at=at, after=after):
+                    server = self.server()
+                    if at == commands - 1:  # Only the logout failed.
+                        self.assertEqual(self.call(server, "save_draft", at, after)["status"], "saved")
+                    else:
+                        with self.assertRaises(mail.imaplib.IMAP4.abort):
+                            self.call(server, "save_draft", at, after)
+                    stored = bool(server.folders['"Drafts"'])
+                    self.assertEqual(self.call(server, "save_draft")["status"], "already_saved" if stored else "saved")
+                    self.assertEqual(len(server.folders['"Drafts"']), 1)
+
+    def test_failed_logout_closes_the_connection_and_keeps_the_error(self):
+        server = self.server((self.OLD, rb"\Seen"))
+        with self.assertRaisesRegex(mail.MailError, "Draft flag"):
+            self.call(server)
+        commands = self.connection.commands
+        with self.assertRaisesRegex(mail.MailError, "Draft flag"):
+            self.call(server, at=commands - 1)
+        self.connection.shutdown.assert_called_once_with()
+
+    def test_draft_deleted_by_the_owner_is_not_revived(self):
+        for others in ((), ((draft_bytes(body="Unrelated", message_id="<other@example.org>"), rb"\Draft"),)):
+            server = self.server((self.OLD, rb"\Draft", rb"\Deleted"), *others)
+            with self.assertRaisesRegex(mail.MailError, "Draft flag"):
+                self.call(server)
+            self.assertIn(rb"\Deleted", server.folders['"Drafts"'][42]["flags"])
+            self.assertFalse([entry for entry in server.calls if entry[0] in ("COPY", "APPEND", "STORE", "EXPUNGE")])
+
+    def test_unfinished_removal_stops_if_the_old_draft_stays_marked(self):
+        server = self.server((self.OLD, rb"\Draft", rb"\Deleted"),
+                             (mail.compose_draft(None, **self.ARGS)[0], rb"\Draft"))
+        with patch.object(mail, "clear_deleted"), self.assertRaisesRegex(mail.MailError, "Draft flag"):
+            self.call(server)
+        self.assertFalse(server.folders['"Trash"'])
+        self.assertEqual(sorted(server.folders['"Drafts"']), [42, 43])
+
+    def test_save_draft_does_not_count_a_deleted_or_edited_draft_as_saved(self):
+        wire, message_id, _ = mail.compose_draft(None, **self.ARGS)
+        server = self.server((wire, rb"\Draft", rb"\Deleted"))
+        self.assertEqual(self.call(server, "save_draft")["status"], "saved")
+        self.assertEqual(self.visible(server), [server.folders['"Drafts"'][100]["raw"]])
+        self.assertEqual(self.call(server, "save_draft")["status"], "already_saved")
+
+        to = b"To: buyer@example.com\r\n"
+        for edited in (draft_bytes(body="Edited by the owner", message_id=message_id),
+                       wire.replace(to, to + b"Cc: boss@example.com\r\n"),
+                       wire.replace(to, to + b"Reply-To: desk@example.org\r\n"),
+                       wire.replace(to, b"To: buyer@example.com, ann@example.com\r\n"),
+                       # The email package reads one address here, or fails.
+                       wire.replace(to, b"To: buyer@example.com; ann@example.com\r\n"),
+                       wire.replace(to, b'To: "\r\n'),
+                       wire.replace(to, to + b'Cc: "\r\n')):
+            with self.subTest(edited=edited):
+                self.assertNotEqual(edited, wire)
+                server = self.server((edited, rb"\Draft"))
+                with self.assertRaisesRegex(mail.MailError, "Not saved.*example:drafts:10:42.*different content or recipients"):
+                    self.call(server, "save_draft")
+                self.assertEqual(self.visible(server), [edited])
+                self.assertFalse([entry for entry in server.calls if entry[0] in ("APPEND", "STORE")])
+
+        # An intact twin counts, also next to an edited one, or on a server that keeps no Draft flag.
+        server = self.server((edited, rb"\Draft"), (wire,))
+        self.assertEqual(self.call(server, "save_draft")["status"], "already_saved")
+
+    def imap_server(self, delays=None, reading=0, trickle=False):
+        """A local IMAP server for one connection. delays holds seconds before the go-ahead and the last reply."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)  # Little of an upload fits in buffers.
+        self.addCleanup(listener.close)
+        go_ahead, last = delays or (0, 0)
+        self.received = 0
+
+        def talk():
+            connection, _ = listener.accept()
+            with connection, connection.makefile("rwb") as stream:
+                stream.write(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
+                stream.flush()
+                while line := stream.readline():
+                    tag, command = line.split()[:2]
+                    if command == b"CAPABILITY":
+                        stream.write(b"* CAPABILITY IMAP4rev1\r\n")
+                    elif command == b"NOOP" and trickle:
+                        for _ in range(100):
+                            stream.write(b"*")
+                            stream.flush()
+                            time.sleep(0.05)
+                    elif command == b"APPEND":
+                        left = int(re.search(rb"\{(\d+)\}", line)[1])
+                        time.sleep(go_ahead)
+                        stream.write(b"+ go\r\n")
+                        stream.flush()
+                        while left:
+                            chunk = stream.read(min(left, 200_000))
+                            if not chunk:
+                                return
+                            left -= len(chunk)
+                            self.received += len(chunk)
+                            time.sleep(reading)
+                        stream.readline()
+                        time.sleep(last)
+                    stream.write(tag + b" OK done\r\n")
+                    stream.flush()
+
+        def serve():
+            try:
+                talk()
+            except OSError:
+                pass  # The broker side gave up and closed the connection.
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        return listener.getsockname()[1]
+
+    def session(self, port, deadline, idle):
+        class PlainSession(mail.SessionLimits, mail.imaplib.IMAP4):
+            """The broker's limits without TLS."""
+
+        with patch.object(mail, "SESSION_DEADLINE", deadline), patch.object(mail, "IMAP_TIMEOUT", idle):
+            imap = PlainSession("127.0.0.1", port)
+        self.addCleanup(imap.shutdown)
+        imap.login("user", "password")
+        return imap
+
+    def test_slow_steady_upload_outlasts_the_socket_timeout(self):
+        # Real imaplib over a local socket: its timeout covers the whole upload, not each idle period.
+        wire = b"x" * 12_000_000
+        imap = self.session(self.imap_server(reading=0.04), deadline=30, idle=1)
+        mail.append_draft(imap, "Drafts", wire)  # Takes about 2.4 s.
+        self.assertEqual(self.received, len(wire))
+        imap.noop()  # The connection is still usable, with the short limit back.
+        self.assertEqual(imap.reader.raw.idle, 1)
+
+    def test_slow_phases_of_an_upload_share_one_deadline(self):
+        # Each phase takes about 1.2 s: the go-ahead, the upload and the last reply. Together they pass the limit.
+        wire = b"x" * 6_000_000
+        imap = self.session(self.imap_server(delays=(1.2, 1.2), reading=0.04), deadline=1.8, idle=0.5)
+        started = time.monotonic()
+        with self.assertRaises((OSError, mail.imaplib.IMAP4.abort)):
+            mail.append_draft(imap, "Drafts", wire)
+        self.assertLess(time.monotonic() - started, 3)
+        with self.assertRaises((OSError, mail.imaplib.IMAP4.abort)):
+            imap.noop()
+
+    def test_trickling_server_cannot_outlast_the_deadline(self):
+        imap = self.session(self.imap_server(trickle=True), deadline=1, idle=0.5)
+        started = time.monotonic()
+        with self.assertRaises(OSError):
+            imap.noop()
+        self.assertLess(time.monotonic() - started, 4)
+
+    def test_silent_server_is_given_up_after_the_short_limit(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        started = time.monotonic()
+        with self.assertRaises(OSError):
+            self.session(listener.getsockname()[1], deadline=30, idle=0.3)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_broker_answers_before_the_client_gives_up(self):
+        self.assertLess(mail.SESSION_DEADLINE + mail.RESPONSE_DEADLINE, mail.DRAFT_CALL_TIMEOUT)
 
 
 class UpdateDraftAttachmentTests(unittest.TestCase):
@@ -1808,9 +2082,10 @@ class LinksDraftTests(unittest.TestCase):
                 self.assertIn(f'href="{mail.html.escape(url)}"', html_of(self.save(f"[x]({url})", format="links")[1]))
 
     def test_links_drafts_deduplicate_and_plain_ids_stay_the_same(self):
-        first, _ = self.save(format="links")
-        self.imap.uid.return_value = ("OK", [b"42"])
+        first, payload = self.save(format="links")
+        self.imap.uid.side_effect = stored_draft(payload)
         again = self.run_tool("save_draft", to="buyer@example.com", subject="Offer", body=LINKS_BODY, format="links")
+        self.imap.uid.side_effect = None
         self.assertEqual((again["status"], again["message_id"]), ("already_saved", first["message_id"]))
         self.assertEqual(self.imap.append.call_count, 1)
         crlf = mail.compose_draft(None, "buyer@example.com", "Offer", LINKS_BODY.replace("\n", "\r\n"),

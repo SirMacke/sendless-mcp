@@ -18,6 +18,17 @@ All notable changes are listed here. The project follows
   text are left out, and the result now says so and names them in `left_out`. An
   unnamed text attachment, and a draft that is a single file without text, now
   also keep their file.
+- Drafts with large attachments no longer fail on ordinary upload speeds. The
+  8-second socket timeout covered the whole upload. Now all IMAP work of a call
+  together gets 160 seconds, which ends before the client gives up.
+- `save_draft` no longer answers `already_saved` for a draft that is marked
+  deleted (it saves a new one) or whose content or recipients were edited since
+  (it returns an error with the draft's reference).
+- A connection lost at the end of a call no longer hides the result or the
+  error. If it was lost while `update_draft` removed the old version, retrying
+  the same update now finishes the removal instead of being refused. If it was
+  lost earlier, once the upload had started, the error says that both versions
+  may be in Drafts and that the same call can be repeated.
 
 ## 1.8.0 - 2026-12-18
 
