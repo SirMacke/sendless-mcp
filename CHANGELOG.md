@@ -3,6 +3,16 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- Drafts, Sent and Trash folders with `[`, `]` or `,` in their name are
+  accepted, such as `[Example]/Drafts`. The comma also occurs in encoded
+  non-ASCII names. Before, the tools reported that the server did not identify
+  exactly one such folder. Names with quotes, backslashes, wildcards or control
+  characters are still refused.
+
 ## 1.8.0 - 2026-12-18
 
 ### Added

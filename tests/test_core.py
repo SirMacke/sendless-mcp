@@ -261,6 +261,31 @@ class MailBoundaryTests(unittest.TestCase):
             self.run_tool("save_draft", to="test@example.com", subject="a", body="b")
         self.imap.append.assert_not_called()
 
+    def test_special_folder_names_with_brackets_and_commas(self):
+        # Comma is part of the alphabet of non-ASCII names. Servers may send either form unquoted.
+        for name in (b'"[Example]/Drafts"', b'"[Example]/My Drafts"', b"[Example]/Drafts",
+                     b'"&MAFMMFSA,w-"', b"&MAFMMFSA,w-", b'"Drafts, old"'):
+            with self.subTest(name=name):
+                self.imap.list.return_value = ("OK", [
+                    b'(\\HasNoChildren) "/" "INBOX"',
+                    b'(\\HasChildren \\Noselect) "/" "[Example]"',
+                    b'(\\Drafts \\HasNoChildren) "/" ' + name,
+                ])
+                self.imap.uid.return_value = ("OK", [b""])
+                self.imap.append.return_value = ("OK", [b"saved"])
+                self.run_tool("save_draft", to="test@example.com", subject="a", body="b")
+                self.assertEqual(self.imap.append.call_args.args[0], name.decode("ascii"))
+
+    def test_special_folder_refuses_names_that_could_change_a_command(self):
+        for name in (b'"a"b"', b'"a\\"b"', b'"a\\\\b"', b'"a\r\nb"', b'"a\nb"', b'"a\x00b"', b'"a\xe5b"', b'"a*"', b'"a%"',
+                     b'"a{3}"', b'"a(b)"', b"a, b", b"a b", b'a"b', b'"Drafts" (x)', b'"Drafts', b"[a]\r\n", b'""'):
+            with self.subTest(name=name):
+                self.imap.list.return_value = ("OK", [b'(\\Drafts) "/" ' + name])
+                with self.assertRaisesRegex(mail.MailError, "exactly one Drafts folder"):
+                    self.run_tool("save_draft", to="test@example.com", subject="a", body="b")
+        self.imap.select.assert_not_called()
+        self.imap.append.assert_not_called()
+
     def test_sent_lookup_pages_by_scoped_uid_and_quotes_literal_search(self):
         self.imap.list.return_value = ("OK", [
             b'(\\HasNoChildren \\Sent) "/" "Sent Mail"',
