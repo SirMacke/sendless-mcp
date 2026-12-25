@@ -19,11 +19,11 @@ All notable changes are listed here. The project follows
   unnamed text attachment, and a draft that is a single file without text, now
   also keep their file.
 - Drafts with large attachments no longer fail on ordinary upload speeds. The
-  8-second socket timeout covered the whole upload; it is now 150 seconds for
-  that step.
+  8-second socket timeout covered the whole upload. Now all IMAP work of a call
+  together gets 160 seconds, which ends before the client gives up.
 - `save_draft` no longer answers `already_saved` for a draft that is marked
-  deleted (it saves a new one) or that was edited since (it returns an error
-  with the draft's reference).
+  deleted (it saves a new one) or whose content or recipients were edited since
+  (it returns an error with the draft's reference).
 - A connection lost at the end of a call no longer hides the result or the
   error. If it was lost while `update_draft` removed the old version, retrying
   the same update now finishes the removal instead of being refused.

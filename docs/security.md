@@ -25,11 +25,14 @@
   folders still file it under the conversation: Mailspring hides it in the
   open conversation but counts it in the thread list's message count.
 - **One call at a time.** Each mailbox's broker serves one connection at a
-  time, with a 35-second client timeout (180 seconds for draft writes, of which
-  the upload to the IMAP server may take 150: about 2 Mbit/s for the largest
-  draft). That
+  time, with a 35-second client timeout (180 seconds for draft writes). That
   serialization is what makes repeated identical saves deduplicate. A request
-  must arrive within 30 seconds.
+  must arrive within 30 seconds. The broker then spends at most 160 seconds on
+  the IMAP server, all steps of a call together, so a slow draft write ends with
+  an answer before the client gives up. Saving the largest draft in that time
+  takes an upload of about 2 Mbit/s. Waiting for an earlier call counts towards
+  the client's timeout, not the broker's: if the client gives up, the draft may
+  still be saved afterwards. Repeating the same call is safe.
 - **Sandbox.** The example service unit scores 1.1 ("OK") with
   `systemd-analyze security`. CI installs it unchanged and runs a call through
   it over TLS. If you loosen it, keep `DynamicUser`, `LoadCredential` and

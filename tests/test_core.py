@@ -525,11 +525,6 @@ class FakeDraftsImap:
         self.trash_keeps_draft = False
         self.fail_trash_seen = False
         self.copy_size = None
-        self.sock = Mock()
-        self.sock.gettimeout.return_value = 8
-
-    def socket(self):
-        return self.sock
 
     def logout(self):
         return ("BYE", [None])
@@ -663,7 +658,7 @@ class LostConnection:
     def __init__(self, server, at=None, after=False):
         self.server, self.at, self.after = server, at, after
         self.commands, self.state = 0, "AUTH"
-        self.response, self.socket, self.shutdown = server.response, server.socket, Mock()
+        self.response, self.shutdown = server.response, Mock()
 
     def __getattr__(self, name):
         def command(*args, **options):
@@ -1632,11 +1627,16 @@ class DraftWriteReliabilityTests(unittest.TestCase):
         to = b"To: buyer@example.com\r\n"
         for edited in (draft_bytes(body="Edited by the owner", message_id=message_id),
                        wire.replace(to, to + b"Cc: boss@example.com\r\n"),
-                       wire.replace(to, to + b"Reply-To: desk@example.org\r\n")):
+                       wire.replace(to, to + b"Reply-To: desk@example.org\r\n"),
+                       wire.replace(to, b"To: buyer@example.com, ann@example.com\r\n"),
+                       # The email package reads one address here, or fails.
+                       wire.replace(to, b"To: buyer@example.com; ann@example.com\r\n"),
+                       wire.replace(to, b'To: "\r\n'),
+                       wire.replace(to, to + b'Cc: "\r\n')):
             with self.subTest(edited=edited):
                 self.assertNotEqual(edited, wire)
                 server = self.server((edited, rb"\Draft"))
-                with self.assertRaisesRegex(mail.MailError, "Not saved.*example:drafts:10:42.*different content"):
+                with self.assertRaisesRegex(mail.MailError, "Not saved.*example:drafts:10:42.*different content or recipients"):
                     self.call(server, "save_draft")
                 self.assertEqual(self.visible(server), [edited])
                 self.assertFalse([entry for entry in server.calls if entry[0] in ("APPEND", "STORE")])
@@ -1645,27 +1645,15 @@ class DraftWriteReliabilityTests(unittest.TestCase):
         server = self.server((edited, rb"\Draft"), (wire,))
         self.assertEqual(self.call(server, "save_draft")["status"], "already_saved")
 
-    def test_upload_gets_its_own_timeout_and_the_old_one_returns(self):
-        for name in ("save_draft", "update_draft"):
-            for fail in (False, True):
-                with self.subTest(name=name, fail=fail):
-                    server = self.server((self.OLD, rb"\Draft"))
-                    server.fail_append = fail
-                    try:
-                        self.call(server, name)
-                    except mail.MailError:
-                        self.assertTrue(fail)
-                    self.assertEqual(server.sock.settimeout.call_args_list, [call(mail.UPLOAD_TIMEOUT), call(8)])
-        self.assertLess(mail.UPLOAD_TIMEOUT, mail.DRAFT_CALL_TIMEOUT)
-
-    def test_slow_steady_upload_outlasts_the_socket_timeout(self):
-        # Real imaplib over a local socket: its timeout covers the whole upload, not each idle period.
+    def imap_server(self, delays=None, reading=0, trickle=False):
+        """A local IMAP server for one connection. delays holds seconds before the go-ahead and the last reply."""
         listener = socket.create_server(("127.0.0.1", 0))
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)  # Little of it fits in buffers.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)  # Little of an upload fits in buffers.
         self.addCleanup(listener.close)
-        received = []
+        go_ahead, last = delays or (0, 0)
+        self.received = 0
 
-        def serve():
+        def talk():
             connection, _ = listener.accept()
             with connection, connection.makefile("rwb") as stream:
                 stream.write(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
@@ -1674,10 +1662,14 @@ class DraftWriteReliabilityTests(unittest.TestCase):
                     tag, command = line.split()[:2]
                     if command == b"CAPABILITY":
                         stream.write(b"* CAPABILITY IMAP4rev1\r\n")
-                    elif command == b"LOGIN":
-                        pass
+                    elif command == b"NOOP" and trickle:
+                        for _ in range(100):
+                            stream.write(b"*")
+                            stream.flush()
+                            time.sleep(0.05)
                     elif command == b"APPEND":
                         left = int(re.search(rb"\{(\d+)\}", line)[1])
+                        time.sleep(go_ahead)
                         stream.write(b"+ go\r\n")
                         stream.flush()
                         while left:
@@ -1685,22 +1677,71 @@ class DraftWriteReliabilityTests(unittest.TestCase):
                             if not chunk:
                                 return
                             left -= len(chunk)
-                            received.append(len(chunk))
-                            time.sleep(0.04)
+                            self.received += len(chunk)
+                            time.sleep(reading)
                         stream.readline()
+                        time.sleep(last)
                     stream.write(tag + b" OK done\r\n")
                     stream.flush()
 
+        def serve():
+            try:
+                talk()
+            except OSError:
+                pass  # The broker side gave up and closed the connection.
+
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
-        wire = b"x" * 12_000_000
-        imap = mail.imaplib.IMAP4("127.0.0.1", listener.getsockname()[1], timeout=0.5)
+        self.addCleanup(thread.join, 10)
+        return listener.getsockname()[1]
+
+    def session(self, port, deadline, idle):
+        class PlainSession(mail.SessionLimits, mail.imaplib.IMAP4):
+            """The broker's limits without TLS."""
+
+        with patch.object(mail, "SESSION_DEADLINE", deadline), patch.object(mail, "IMAP_TIMEOUT", idle):
+            imap = PlainSession("127.0.0.1", port)
+        self.addCleanup(imap.shutdown)
         imap.login("user", "password")
+        return imap
+
+    def test_slow_steady_upload_outlasts_the_socket_timeout(self):
+        # Real imaplib over a local socket: its timeout covers the whole upload, not each idle period.
+        wire = b"x" * 12_000_000
+        imap = self.session(self.imap_server(reading=0.04), deadline=30, idle=1)
         mail.append_draft(imap, "Drafts", wire)  # Takes about 2.4 s.
-        self.assertEqual(sum(received), len(wire))
-        self.assertEqual(imap.socket().gettimeout(), 0.5)
-        imap.shutdown()
-        thread.join(5)
+        self.assertEqual(self.received, len(wire))
+        imap.noop()  # The connection is still usable, with the short limit back.
+        self.assertEqual(imap.reader.raw.idle, 1)
+
+    def test_slow_phases_of_an_upload_share_one_deadline(self):
+        # Each phase takes about 1.2 s: the go-ahead, the upload and the last reply. Together they pass the limit.
+        wire = b"x" * 6_000_000
+        imap = self.session(self.imap_server(delays=(1.2, 1.2), reading=0.04), deadline=1.8, idle=0.5)
+        started = time.monotonic()
+        with self.assertRaises((OSError, mail.imaplib.IMAP4.abort)):
+            mail.append_draft(imap, "Drafts", wire)
+        self.assertLess(time.monotonic() - started, 3)
+        with self.assertRaises((OSError, mail.imaplib.IMAP4.abort)):
+            imap.noop()
+
+    def test_trickling_server_cannot_outlast_the_deadline(self):
+        imap = self.session(self.imap_server(trickle=True), deadline=1, idle=0.5)
+        started = time.monotonic()
+        with self.assertRaises(OSError):
+            imap.noop()
+        self.assertLess(time.monotonic() - started, 4)
+
+    def test_silent_server_is_given_up_after_the_short_limit(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        started = time.monotonic()
+        with self.assertRaises(OSError):
+            self.session(listener.getsockname()[1], deadline=30, idle=0.3)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_broker_answers_before_the_client_gives_up(self):
+        self.assertLess(mail.SESSION_DEADLINE + mail.RESPONSE_DEADLINE, mail.DRAFT_CALL_TIMEOUT)
 
 
 class UpdateDraftAttachmentTests(unittest.TestCase):

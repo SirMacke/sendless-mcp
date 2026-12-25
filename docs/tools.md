@@ -6,7 +6,7 @@
 | `read_message` | Reads one Inbox, Sent or Drafts message with `BODY.PEEK`. Returns headers and up to 30,000 characters of the text body. |
 | `search_sent` | Searches Sent by `to`, `cc`, `text`, `message_id` or `reply_to` (In-Reply-To and References). |
 | `search_drafts` | Searches Drafts by `to`, `message_id` or `reply_to`. |
-| `save_draft` | Appends a new plain-text draft with the `\Draft` flag. Takes one recipient, an optional Inbox `reply_to` for threading, optional attachments and an optional `format` (see [Links](#links)). A repeated identical call returns `already_saved`, or an error with the draft's reference if that draft has been edited since. A draft marked deleted does not count as saved. |
+| `save_draft` | Appends a new plain-text draft with the `\Draft` flag. Takes one recipient, an optional Inbox `reply_to` for threading, optional attachments and an optional `format` (see [Links](#links)). A repeated identical call returns `already_saved`, or an error with the draft's reference if its content or recipients have been edited since. A draft marked deleted does not count as saved. |
 | `update_draft` | Replaces one draft with a revision. Omitting `attachments` keeps the old files, a list replaces them, `[]` drops them, and a list with `keep_attachments: true` adds to them. A draft with HTML text needs an explicit `format`. |
 | `set_read` | Sets or clears `\Seen`. |
 | `set_junk` | Sets or clears `$Junk` (and clears `$NotJunk`) without moving the message. |

@@ -60,9 +60,14 @@ READ_TIMEOUT = 3
 REQUEST_DEADLINE = 30
 RESPONSE_DEADLINE = 10
 DRAFT_CALL_TIMEOUT = 180  # A draft write may append and read back about 29 MB.
-# One APPEND. The socket timeout covers a whole upload, however steady, so the
-# short one for other commands would refuse large drafts on ordinary uplinks.
-UPLOAD_TIMEOUT = 150
+# One idle wait for the IMAP server, except during an upload: the limit would
+# cover all of it, however steady, and so refuse large drafts on ordinary uplinks.
+IMAP_TIMEOUT = 8
+# Everything between connecting to the IMAP server and logging out. With the
+# response, this ends before the client's DRAFT_CALL_TIMEOUT, so the agent hears
+# the outcome of a slow draft write.
+SESSION_DEADLINE = 160
+IMAP_LINE_LIMIT = 1_000_000  # As in imaplib.
 # A request line longer than REQUEST_LIMIT may only be long because of base64 data,
 # which has none of these characters. Capping them keeps json.loads at a few MiB.
 JSON_STRUCTURE = (b"{", b"[", b",", b'"')
@@ -438,9 +443,9 @@ def write_line(stream, value):
 class DeadlineReader(io.RawIOBase):
     """Socket reads that stop at an overall deadline, not just per read."""
 
-    def __init__(self, sock, deadline):
+    def __init__(self, sock, deadline, idle=READ_TIMEOUT):
         super().__init__()
-        self.sock, self.deadline = sock, deadline
+        self.sock, self.deadline, self.idle = sock, deadline, idle
 
     def readable(self):
         return True
@@ -448,9 +453,61 @@ class DeadlineReader(io.RawIOBase):
     def readinto(self, buffer):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("The request was not received in time.")
-        self.sock.settimeout(min(READ_TIMEOUT, remaining))
-        return self.sock.recv_into(buffer)
+            raise TimeoutError("The data was not received in time.")
+        self.sock.settimeout(min(self.idle, remaining))
+        try:
+            return self.sock.recv_into(buffer)
+        except TimeoutError:
+            self.deadline = 0  # A late answer must not be read as the answer to a later request.
+            raise
+
+
+class SessionLimits:
+    """Mixin for an imaplib class: one deadline for the whole session, and a short limit on idle waits."""
+
+    def __init__(self, *args, **options):
+        self.deadline = time.monotonic() + SESSION_DEADLINE
+        super().__init__(*args, timeout=IMAP_TIMEOUT, **options)
+
+    def open(self, *args, **options):
+        super().open(*args, **options)
+        self.reader = io.BufferedReader(DeadlineReader(self.sock, self.deadline, IMAP_TIMEOUT), 65_536)
+
+    def read(self, size):
+        # In pieces, so that the size a server claims is not allocated up front.
+        parts = []
+        while size > 0 and (data := self.reader.read(min(size, 1_048_576))):
+            parts.append(data)
+            size -= len(data)
+        return b"".join(parts)
+
+    def readline(self):
+        line = self.reader.readline(IMAP_LINE_LIMIT + 1)
+        if len(line) > IMAP_LINE_LIMIT:
+            raise self.error("line too long")
+        return line
+
+    def send(self, data):
+        with memoryview(data) as view:
+            for start in range(0, len(view), 1_048_576):
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("The data was not sent in time.")
+                self.sock.settimeout(min(self.reader.raw.idle, remaining))
+                super().send(view[start:start + 1_048_576])
+
+    def append(self, *args):
+        """Only the session's deadline limits an upload and the waits around it."""
+        limits = self.reader.raw
+        idle, limits.idle = limits.idle, SESSION_DEADLINE
+        try:
+            return super().append(*args)
+        finally:
+            limits.idle = idle
+
+
+class ImapSession(SessionLimits, imaplib.IMAP4_SSL):
+    """The broker's IMAP connection."""
 
 
 def valid_ref(value, scope="inbox"):
@@ -960,14 +1017,8 @@ def with_attachments(entry, attachments):
 
 
 def append_draft(imap, drafts, wire):
-    """The only IMAP APPEND path: one unsent draft, with time for a slow upload."""
-    connection = imap.socket()
-    timeout = connection.gettimeout()
-    connection.settimeout(UPLOAD_TIMEOUT)
-    try:
-        result(imap.append(drafts, r"(\Draft)", None, wire))
-    finally:
-        connection.settimeout(timeout)
+    """The only IMAP APPEND path: one unsent draft."""
+    result(imap.append(drafts, r"(\Draft)", None, wire))
 
 
 def save_draft(imap, to, subject, body, reply_to=None, from_address=None, attachments=(), format=None):
@@ -982,8 +1033,8 @@ def save_draft(imap, to, subject, body, reply_to=None, from_address=None, attach
         if any(same_content(imap, uid, expected) for uid in existing):
             return with_attachments({"status": "already_saved", "message_id": message_id, "from": sender}, attachments)
         ref = f"{MAILBOX.key}:drafts:{validity}:{max(existing, key=int)}"
-        raise MailError(f"Not saved. Draft {ref} was first saved from this same call but now has different content, "
-                        "for example because the owner edited it. Read it before you go on.")
+        raise MailError(f"Not saved. Draft {ref} was first saved from this same call but now has different content "
+                        "or recipients, for example because the owner edited it. Read it before you go on.")
     append_draft(imap, drafts, wire)
     return with_attachments({"status": "saved", "message_id": message_id, "from": sender}, attachments)
 
@@ -1091,6 +1142,18 @@ def leaf_bytes(headers, raw, start, end):
     raise ValueError("unknown transfer encoding")
 
 
+def header_addresses(message, field):
+    """The addresses in one field, or ValueError if it cannot be read as an address list."""
+    try:
+        headers = message.get_all(field, [])
+    except Exception:  # The email package raises several unrelated types on malformed addresses.
+        raise ValueError("unreadable address header") from None
+    # With this defect, addresses may hold only the first of several, as in "a@example.com; b@example.com".
+    if any(isinstance(defect, InvalidHeaderDefect) for header in headers for defect in header.defects):
+        raise ValueError("not a plain address list")
+    return [str(address.addr_spec).lower() for header in headers for address in header.addresses]
+
+
 def draft_content(raw):
     """Fields that define a draft's content, compared after an IMAP round trip."""
     header_end, body_start = split_headers(raw, 0, len(raw))
@@ -1123,12 +1186,12 @@ def draft_content(raw):
         return None
     if body is None:
         return None
-
-    def addresses(field):
-        return [str(address.addr_spec).lower() for header in message.get_all(field, [])
-                for address in getattr(header, "addresses", ())]
+    try:
+        addresses = [header_addresses(message, field) for field in ("From", "To", "Cc", "Bcc", "Reply-To")]
+    except ValueError:
+        return None
     return (
-        addresses("From"), addresses("To"), addresses("Cc"), addresses("Bcc"), addresses("Reply-To"),
+        *addresses,
         str(message.get("Subject", "")),
         MESSAGE_ID.findall(str(message.get("In-Reply-To", ""))),
         MESSAGE_ID.findall(str(message.get("References", ""))),
@@ -1191,12 +1254,9 @@ def refuse_dropped_recipients(headers):
     present = {name.lower() for name, value in headers.raw_items() if str(value).strip()}
     dropped = [name for name in ("Cc", "Bcc", "Reply-To") if name.lower() in present]
     try:
-        to = headers.get_all("To", [])
-        if any(isinstance(defect, InvalidHeaderDefect) for header in to for defect in header.defects):
-            raise ValueError("not a plain address list")
-        if sum(len(header.addresses) for header in to) > 1:
+        if len(header_addresses(headers, "To")) > 1:
             dropped.append("more than one To recipient")
-    except Exception:  # The email package raises several unrelated types on malformed addresses.
+    except ValueError:
         dropped.append("an unreadable To line")
     if dropped:
         raise MailError(f"The draft being revised has {', '.join(dropped)}. A revision would drop that. "
@@ -1521,7 +1581,7 @@ def broker():
     tls = ssl.create_default_context()
 
     def connect():
-        imap = imaplib.IMAP4_SSL(MAILBOX.imap_host, MAILBOX.imap_port, ssl_context=tls, timeout=8)
+        imap = ImapSession(MAILBOX.imap_host, MAILBOX.imap_port, ssl_context=tls)
         try:
             imap.login(MAILBOX.username, credential)
         except Exception:
