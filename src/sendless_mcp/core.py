@@ -67,6 +67,7 @@ IMAP_TIMEOUT = 8
 # response, this ends before the client's DRAFT_CALL_TIMEOUT, so the agent hears
 # the outcome of a slow draft write.
 SESSION_DEADLINE = 160
+TLS_RECORD = 16_384  # The most data one TLS record holds.
 IMAP_LINE_LIMIT = 1_000_000  # As in imaplib.
 # A request line longer than REQUEST_LIMIT may only be long because of base64 data,
 # which has none of these characters. Capping them keeps json.loads at a few MiB.
@@ -488,13 +489,14 @@ class SessionLimits:
         return line
 
     def send(self, data):
+        # At most one TLS record at a time: over TLS, sendall gives each record the full socket timeout again.
         with memoryview(data) as view:
-            for start in range(0, len(view), 1_048_576):
+            for start in range(0, len(view), TLS_RECORD):
                 remaining = self.deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("The data was not sent in time.")
                 self.sock.settimeout(min(self.reader.raw.idle, remaining))
-                super().send(view[start:start + 1_048_576])
+                super().send(view[start:start + TLS_RECORD])
 
     def append(self, *args):
         """Only the session's deadline limits an upload and the waits around it."""
@@ -1476,23 +1478,29 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
         if before is None or rb"\deleted" in before[0]:
             raise not_a_draft
     unmarked = copy_draft_to_trash(imap, uid, trash, before[1])
-    if not reuse:
-        response_code(imap, "APPENDUID")  # Discard any stale response code.
-        append_draft(imap, drafts, wire)
-        code = response_code(imap, "APPENDUID")
-        if len(code) != 2 or code[0].decode("ascii", "replace") != validity or not code[1].isdigit():
+    try:
+        if not reuse:
+            response_code(imap, "APPENDUID")  # Discard any stale response code.
+            append_draft(imap, drafts, wire)
+            code = response_code(imap, "APPENDUID")
+            if len(code) != 2 or code[0].decode("ascii", "replace") != validity or not code[1].isdigit():
+                raise MailError("The IMAP server did not confirm the revised draft. "
+                                "The previous draft was left in place.")
+            reuse = [code[1].decode("ascii")]
+        if select_folder(imap, drafts, readonly=False) != validity:
+            raise MailError("The Drafts folder changed during the revision. Both versions may remain.")
+        found = set(matching_drafts(imap, message_id))
+        del wire
+        saved = [value for value in reuse if value in found and value != uid and same_content(imap, value, expected)]
+        if not saved:
             raise MailError("The IMAP server did not confirm the revised draft. The previous draft was left in place.")
-        reuse = [code[1].decode("ascii")]
-    if select_folder(imap, drafts, readonly=False) != validity:
-        raise MailError("The Drafts folder changed during the revision. Both versions may remain.")
-    found = set(matching_drafts(imap, message_id))
-    del wire
-    saved = [value for value in reuse if value in found and value != uid and same_content(imap, value, expected)]
-    if not saved:
-        raise MailError("The IMAP server did not confirm the revised draft. The previous draft was left in place.")
-    entry = with_attachments({"draft": f"{MAILBOX.key}:drafts:{validity}:{max(saved, key=int)}",
-                              "message_id": message_id, "from": sender}, files)
-    outcome = remove_replaced_draft(imap, uid, before)
+        entry = with_attachments({"draft": f"{MAILBOX.key}:drafts:{validity}:{max(saved, key=int)}",
+                                  "message_id": message_id, "from": sender}, files)
+        outcome = remove_replaced_draft(imap, uid, before)
+    except (OSError, imaplib.IMAP4.abort) as error:
+        raise MailError("The connection to the IMAP server failed during the revision. Drafts may hold the "
+                        "previous draft, the revision or both. Call update_draft again with the same arguments "
+                        "to finish.") from error
     if outcome == "changed":
         entry = {**entry, "status": "saved_previous_kept", "previous": draft,
                  "note": "The previous draft changed during the revision, so both versions are in Drafts."}
