@@ -664,8 +664,8 @@ class MessageBodyTests(unittest.TestCase):
     def test_a_blank_plain_version_gives_way_to_html(self):
         self.assertEqual(self.body(b"alternative", self.PLAIN + b" ", self.HTML + b"<p>Real</p>"),
                          ("text/html", "<p>Real</p>"))
-        self.assertEqual(self.body(b"alternative", self.PLAIN + b"\xe2\x80\x8b", self.HTML + b"<p>Real</p>")[1],
-                         "<p>Real</p>")
+        unseen = b"Content-Type: text/plain; charset=utf-8\n\n\xe2\x80\x8b"  # A zero-width space.
+        self.assertEqual(self.body(b"alternative", unseen, self.HTML + b"<p>Real</p>"), ("text/html", "<p>Real</p>"))
         related = self.multipart(b"related", self.HTML + b"<p>Real</p>", b"Content-Type: image/png\n\nx")
         self.assertEqual(self.body(b"alternative", self.PLAIN + b"\n", related), ("text/html", "<p>Real</p>"))
 
