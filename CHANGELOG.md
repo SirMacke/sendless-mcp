@@ -3,6 +3,21 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- `update_draft` refuses a draft that has Cc, Bcc, Reply-To or more than one To
+  recipient, before any change on the server. Before, the revision dropped them
+  without a note. The error tells the agent to ask the owner.
+
+### Fixed
+
+- `update_draft` no longer drops an attachment because it has a Content-ID,
+  which some mail clients give to every file. Only images that the draft's HTML
+  text shows in place are left out. An unnamed text attachment, and a draft that
+  is a single file without text, now also keep their file.
+
 ## 1.8.0 - 2026-12-18
 
 ### Added

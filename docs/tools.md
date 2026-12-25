@@ -47,6 +47,17 @@ call passes `format`. Pass `"links"` to rebuild it from `body`, or `"plain"` to
 replace it with plain text. This keeps a revision from dropping the formatting
 silently. Plain drafts are revised without `format`, as before.
 
+## What a revision keeps
+
+`update_draft` writes one To recipient and no Cc, Bcc or Reply-To. It refuses
+a draft that has any of these, or more than one To recipient, before it changes
+anything. The owner can then edit that draft in the mail client, or remove those
+fields there so that it can be revised.
+
+With the old files kept, every file on the draft is carried over. Only images
+shown inside an HTML body are left out: they go with the text that the revision
+replaces.
+
 ## From addresses
 
 When `from_aliases` or `reply_aliases` is configured, `save_draft` and

@@ -24,6 +24,7 @@ import time
 import unicodedata
 import urllib.parse
 from email import policy
+from email.errors import InvalidHeaderDefect
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -209,6 +210,8 @@ def tool_specs():
              "The previous version is copied to Trash and removed only after the revision is saved, "
              "and is kept if it changed meanwhile. Ask the owner to close the draft in their mail "
              "client first. This cannot send. "
+             "A draft with Cc, Bcc, Reply-To or more than one To recipient is refused, because a "
+             "revision would drop them: ask the owner. "
              "Attachments: omit attachments to keep the previous draft's files; pass a list to replace "
              "them, [] to drop them, or a list with keep_attachments true to add to them. "
              "Format: a draft with formatted (HTML) text is revised only with an explicit format, "
@@ -1127,17 +1130,48 @@ def same_content(imap, uid, expected):
     return stored is not None and stored == expected
 
 
-def is_attachment_part(headers):
-    """Whether a mail client shows this part as a file of the draft.
+def embedded_ids(leaves, raw):
+    """The Content-IDs of the images that the draft's HTML text shows in place."""
+    ids = set()
+    for headers, start, end in leaves:
+        if headers.get_content_type() == "text/html" and headers.get_filename() is None:
+            markup = html.unescape(leaf_bytes(headers, raw, start, end).decode("latin-1"))
+            ids.update(urllib.parse.unquote(value) for value in re.findall(r"""(?i)\bcid:([^\s"'<>()]+)""", markup))
+    return ids
 
-    Unnamed text/plain and text/html parts are body text. Parts with a
-    Content-ID belong to an HTML body that a plain-text revision replaces, and
-    clients hide them. Every other part is a file, whatever its
-    Content-Disposition.
+
+def is_attachment_part(headers, embedded=()):
+    """Whether this part is a file of the draft that a revision must not lose.
+
+    Unnamed text/plain and text/html parts are body text. Parts that the HTML
+    body shows through their Content-ID go with that body, which a revision
+    replaces. A Content-ID alone means nothing: some clients give one to every
+    file. Every other part, and any part marked as an attachment, is a file.
     """
-    if headers.get("Content-ID"):
+    if headers.get_content_disposition() == "attachment":
+        return True
+    if str(headers.get("Content-ID", "")).strip().strip("<>") in embedded:
         return False
     return headers.get_filename() is not None or headers.get_content_type() not in ("text/plain", "text/html")
+
+
+def refuse_dropped_recipients(headers):
+    """Refuse a revision that would silently drop recipients: it writes one To address only."""
+    # raw_items does not parse, so a malformed header cannot hide or fail here.
+    present = {name.lower() for name, value in headers.raw_items() if str(value).strip()}
+    dropped = [name for name in ("Cc", "Bcc", "Reply-To") if name.lower() in present]
+    try:
+        to = headers.get_all("To", [])
+        if any(isinstance(defect, InvalidHeaderDefect) for header in to for defect in header.defects):
+            raise ValueError("not a plain address list")
+        if sum(len(header.addresses) for header in to) > 1:
+            dropped.append("more than one To recipient")
+    except Exception:  # The email package raises several unrelated types on malformed addresses.
+        dropped.append("an unreadable To line")
+    if dropped:
+        raise MailError(f"The draft being revised has {', '.join(dropped)}. A revision would drop that. "
+                        "Nothing was changed. Ask the owner to edit this draft in their mail client, or to "
+                        "remove those fields there if it should be revised without them.")
 
 
 def has_html_body(headers, raw):
@@ -1155,14 +1189,14 @@ def has_html_body(headers, raw):
                         'Pass format "links" or "plain".') from None
 
 
-def previous_attachments(raw, headers):
+def previous_attachments(raw):
     """The files a mail client shows on the draft being replaced, carried over by content."""
-    if headers.get_content_maintype() != "multipart":
-        return []
     kept, total = [], 0
     try:
-        for part, start, end in mime_leaves(raw, 0, len(raw)):
-            if not is_attachment_part(part):
+        leaves = mime_leaves(raw, 0, len(raw))
+        embedded = embedded_ids(leaves, raw)
+        for part, start, end in leaves:
+            if not is_attachment_part(part, embedded):
                 continue
             content_type = part.get_content_type()
             filename = part.get_filename()
@@ -1284,7 +1318,8 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
         raise MailError("The draft is no longer in Drafts. Search Drafts again before revising it.")
     if rb"\draft" not in before[0] or rb"\deleted" in before[0]:
         raise MailError("Only an unsent draft carrying the Draft flag can be revised.")
-    _, raw = fetch_message(imap, uid, "BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID IN-REPLY-TO CONTENT-TYPE)]")
+    _, raw = fetch_message(imap, uid, "BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC REPLY-TO MESSAGE-ID IN-REPLY-TO "
+                                      "CONTENT-TYPE CONTENT-DISPOSITION)]")
     previous = BytesParser(policy=policy.default).parsebytes(raw)
     if not matches_single_address(previous, "From", sender):
         # An explicit from_address may move a draft between the mailbox address and its
@@ -1300,8 +1335,11 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
     old_parent = MESSAGE_ID.findall(str(previous.get("In-Reply-To", "")))
     if old_parent != MESSAGE_ID.findall(str(mail.get("In-Reply-To", ""))):
         raise MailError("A revision must reply to the same message. Pass the original reply_to.")
+    refuse_dropped_recipients(previous)
     previous_raw = None
-    if previous.get_content_maintype() == "multipart" and (keep_attachments or format is None):
+    # A draft may be a single file without any text, so being multipart is not the only sign of files.
+    may_have_files = is_attachment_part(previous)
+    if (keep_attachments and may_have_files) or (format is None and previous.get_content_maintype() == "multipart"):
         previous_raw = fetch_whole_draft(imap, uid)
         if previous_raw is None:
             if keep_attachments:
@@ -1312,7 +1350,7 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
         # Without this, a plain revision would silently drop the draft's links and formatting.
         raise MailError("The draft being revised has formatted (HTML) text. Pass format \"links\" to "
                         "rebuild it with links from body, or format \"plain\" to replace it with plain text.")
-    files = previous_attachments(previous_raw, previous) if keep_attachments else []
+    files = previous_attachments(previous_raw) if keep_attachments and may_have_files else []
     for item in attachments or ():
         # Passing a kept file again does not attach it twice.
         if not any((item.filename, item.data) == (other.filename, other.data) for other in files):
