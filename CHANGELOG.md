@@ -3,6 +3,15 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- `set_read`, `set_junk` and `update_draft` work on Python 3.14.8, where
+  `imaplib` refuses flags passed as byte strings. There, the first two failed
+  and `update_draft` saved the revision but left the previous version in
+  Drafts.
+
 ## 1.8.0 - 2026-12-18
 
 ### Added

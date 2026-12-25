@@ -370,7 +370,7 @@ class MailBoundaryTests(unittest.TestCase):
                 self.imap.select.assert_called_once_with("INBOX", readonly=False)
                 self.assertEqual(self.imap.uid.call_args_list, [
                     call("FETCH", "42", "(UID FLAGS)"),
-                    call("STORE", "42", f"{mode}FLAGS.SILENT", rb"(\Seen)"),
+                    call("STORE", "42", f"{mode}FLAGS.SILENT", r"(\Seen)"),
                     call("FETCH", "42", "(UID FLAGS)"),
                 ])
 
@@ -390,11 +390,11 @@ class MailBoundaryTests(unittest.TestCase):
         self.assertEqual(self.imap.select.call_args_list, [call('"Sent"', readonly=False)] * 2)
         self.assertEqual(self.imap.uid.call_args_list, [
             call("FETCH", "42", "(UID FLAGS)"),
-            call("STORE", "42", "+FLAGS.SILENT", b"($Junk)"),
-            call("STORE", "42", "-FLAGS.SILENT", b"($notjunk)"),
+            call("STORE", "42", "+FLAGS.SILENT", "($Junk)"),
+            call("STORE", "42", "-FLAGS.SILENT", "($notjunk)"),
             call("FETCH", "42", "(UID FLAGS)"),
             call("FETCH", "42", "(UID FLAGS)"),
-            call("STORE", "42", "-FLAGS.SILENT", b"($Junk)"),
+            call("STORE", "42", "-FLAGS.SILENT", "($Junk)"),
             call("FETCH", "42", "(UID FLAGS)"),
         ])
         self.imap.expunge.assert_not_called()
@@ -604,7 +604,7 @@ class FakeDraftsImap:
         if command == "STORE":
             if self.readonly:
                 return ("NO", [b"Read-only"])
-            uid, mode, flags = int(args[0]), args[1], args[2]
+            uid, mode, flags = int(args[0]), args[1], args[2].encode("ascii")
             if in_trash and (self.fail_trash_store or (self.fail_trash_seen and b"Seen" in flags)):
                 return ("NO", [b"Temporary failure"])
             changed = set(mail.imaplib.ParseFlags(b"FLAGS " + flags))
@@ -689,13 +689,13 @@ class UpdateDraftTests(unittest.TestCase):
         self.assertLess(names.index("TRASH FETCH"), names.index("APPEND"))
         self.assertLess(names.index("APPEND"), names.index("STORE"))
         self.assertEqual([entry for entry in server.calls if entry[0] == "TRASH STORE"], [
-            ("TRASH STORE", "100", "-FLAGS.SILENT", rb"(\Draft)"),
-            ("TRASH STORE", "100", "+FLAGS.SILENT", rb"(\Seen)"),
+            ("TRASH STORE", "100", "-FLAGS.SILENT", r"(\Draft)"),
+            ("TRASH STORE", "100", "+FLAGS.SILENT", r"(\Seen)"),
         ])
         self.assertIn(("SELECT", '"Trash"', False), server.calls)
         self.assertEqual([entry for entry in server.calls if entry[0] == "COPY"], [("COPY", "42", '"Trash"')])
         self.assertEqual([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")], [
-            ("STORE", "42", "+FLAGS.SILENT", rb"(\Deleted)"),
+            ("STORE", "42", "+FLAGS.SILENT", r"(\Deleted)"),
             ("EXPUNGE", "42"),
         ])
         self.assertTrue(all(entry[1] == '"Drafts"' for entry in server.calls if entry[0] == "APPEND"))
@@ -825,7 +825,7 @@ class UpdateDraftTests(unittest.TestCase):
             self.update()
         self.assertEqual(sorted(self.drafts(server)), [42, 100])
         self.assertEqual(self.drafts(server)[42]["flags"], {rb"\Draft"})
-        self.assertEqual(server.calls[-1], ("STORE", "42", "-FLAGS.SILENT", rb"(\Deleted)"))
+        self.assertEqual(server.calls[-1], ("STORE", "42", "-FLAGS.SILENT", r"(\Deleted)"))
 
         server.expunge_keeps = False
         self.assertEqual(self.update()["status"], "updated")
@@ -1457,7 +1457,7 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
         self.assertEqual([item["filename"] for item in updated["attachments"]], ["offer.pdf", "Översikt.xlsx"])
         self.assertEqual([item["raw"] for item in server.folders['"Trash"'].values()], [old])
         self.assertEqual([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")], [
-            ("STORE", "42", "+FLAGS.SILENT", rb"(\Deleted)"), ("EXPUNGE", "42")])
+            ("STORE", "42", "+FLAGS.SILENT", r"(\Deleted)"), ("EXPUNGE", "42")])
         self.assertEqual(self.update(draft=updated["draft"])["status"], "unchanged")
 
     def test_keeps_the_files_a_mail_client_shows_on_its_own_drafts(self):
