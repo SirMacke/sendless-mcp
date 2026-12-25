@@ -4,6 +4,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -49,7 +50,7 @@ class MailBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.imap = Mock()
         self.imap.select.return_value = ("OK", [b"2"])
-        responses = {"UIDVALIDITY": b"10", "PERMANENTFLAGS": rb"(\Seen \*)"}
+        responses = {"UIDVALIDITY": b"10", "PERMANENTFLAGS": rb"(\Seen \*)", "EXISTS": b"2"}
         self.imap.response.side_effect = lambda name: (name, [responses[name]])
         self.context = MagicMock()
         self.context.__enter__.return_value = self.imap
@@ -102,6 +103,7 @@ class MailBoundaryTests(unittest.TestCase):
 
     def test_inbox_listing_uses_stable_refs_and_peeks_headers(self):
         self.imap.uid.side_effect = [
+            ("OK", [b"8"]),  # Nothing is at or after UID 9, so the server names the newest message.
             ("OK", [b"7 8"]),
             ("OK", [(b"1 (UID 7 BODY[HEADER] {18}", b"Subject: older\r\n\r\n"),
                     (b"2 (UID 8 BODY[HEADER] {18}", b"Subject: newer\r\n\r\n")]),
@@ -110,9 +112,67 @@ class MailBoundaryTests(unittest.TestCase):
         self.assertEqual([entry["message"] for entry in entries], ["example:10:8", "example:10:7"])
         self.imap.select.assert_called_once_with("INBOX", readonly=True)
         self.assertEqual(self.imap.uid.call_args_list, [
-            call("SEARCH", None, "UID", "1:8"),
+            call("SEARCH", None, "UID", "9:*"),
+            call("SEARCH", None, "UID", "1:8", "1:2"),
             call("FETCH", b"7,8", f"(UID {mail.HEADERS})"),
         ])
+
+    def test_inbox_pages_stay_short_however_large_the_inbox(self):
+        # imaplib refuses lines over 1,000,000 bytes, which a search for all of a large Inbox exceeds.
+        uids = [uid for uid in range(100_000, 400_000) if uid % 7]
+
+        def uid_command(command, *args):
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID %s BODY[HEADER] {15}" % uid, b"Subject: x\r\n\r\n")
+                               for uid in args[0].split(b",")])
+            found, criteria = uids, list(args[1:])
+            while criteria:
+                key = criteria.pop(0)
+                if key == "UID":
+                    # * is the newest message, and a range counts in either order.
+                    low, high = sorted(uids[-1] if end == "*" else int(end) for end in criteria.pop(0).split(":"))
+                    found = [uid for uid in found if low <= uid <= high]
+                else:
+                    first, last = map(int, key.split(":"))
+                    found = [uid for uid in found if uid in uids[first - 1:last]]
+            line = b" ".join(b"%d" % uid for uid in found)
+            self.assertLess(len(line), 1_000_000)
+            return ("OK", [line])
+
+        self.imap.response.side_effect = lambda name: (name, [{"UIDVALIDITY": b"10", "EXISTS": b"%d" % len(uids)}[name]])
+        self.imap.uid.side_effect = uid_command
+        seen, before = [], {}
+        for _ in range(3):
+            page = self.run_tool("list_inbox", limit=30, **before)
+            seen += [int(entry["message"].rsplit(":", 1)[1]) for entry in page]
+            before = {"before": page[-1]["message"]}
+        self.assertEqual(seen, uids[:-91:-1])
+
+        # The reference's message may be gone (15), the oldest, or older or newer than everything there.
+        uids = [10, 20, 30, 40]
+        for cursor, expected in ((40, [30, 20]), (35, [30, 20]), (20, [10]), (15, [10]), (10, []), (1, []), (99, [40, 30])):
+            with self.subTest(cursor=cursor):
+                page = self.run_tool("list_inbox", limit=2, before=f"example:10:{cursor}")
+                self.assertEqual([entry["message"] for entry in page], [f"example:10:{uid}" for uid in expected])
+
+    def test_empty_inbox_and_missing_size(self):
+        self.imap.response.side_effect = lambda name: (name, [{"UIDVALIDITY": b"10", "EXISTS": b"0"}[name]])
+        self.assertEqual(self.run_tool("list_inbox"), [])
+        self.imap.uid.assert_not_called()
+        with self.assertRaisesRegex(mail.MailError, "folder changed"):
+            self.run_tool("list_inbox", before="example:11:5")
+        self.imap.response.side_effect = lambda name: (name, [b"10" if name == "UIDVALIDITY" else None])
+        with self.assertRaisesRegex(mail.MailError, "size of the Inbox"):
+            self.run_tool("list_inbox")
+
+    def test_bad_recipients_and_subjects_are_named_before_login(self):
+        for to in ('""', "bob@", "a@b@c", "<bob@example.org>", "@example.org", "bob", "(x)@example.org", ""):
+            with self.subTest(to=to), self.assertRaisesRegex(mail.MailError, "one plain email address"):
+                self.run_tool("save_draft", to=to, subject="Fixture", body="Text")
+        for char in "\n\r\x0b\x1e\x85\u2028\u2029":
+            with self.subTest(char=char), self.assertRaisesRegex(mail.MailError, "Invalid draft subject"):
+                self.run_tool("save_draft", to="bob@example.org", subject=f"a{char}b", body="Text")
+        self.connect.assert_not_called()
 
     def test_references_are_scoped_to_their_mailbox(self):
         pairs = (("alpha", "beta"), ("beta", "alpha"))
@@ -473,6 +533,109 @@ class MailBoundaryTests(unittest.TestCase):
             result = mail.mcp_request({"method": "tools/call", "params": {"name": "list_inbox"}})
         self.assertTrue(result["isError"])
         self.assertEqual(json.loads(result["content"][0]["text"]), {"error": "Response exceeded the limit."})
+
+
+class FailureLogTests(unittest.TestCase):
+    """The agent gets a fixed error; the administrator's log says which kind of failure it was."""
+
+    SECRET, SERVER_TEXT = "hemligt-l\u00f6sen", "[AUTHENTICATIONFAILED] internal server text"
+
+    def serve(self, connect, request=b'{"name":"list_inbox","arguments":{}}\n'):
+        with patch("sys.stderr", new_callable=io.StringIO) as log:
+            reply = json.loads(serve_bytes([request], connect))
+        self.assertIn("Mail connection or operation failed", reply["error"])
+        self.assertNotIn(self.SECRET, log.getvalue() + reply["error"])
+        self.assertNotIn("server text", log.getvalue() + reply["error"])
+        self.assertEqual(log.getvalue().count("\n"), 1)
+        return log.getvalue()
+
+    def test_connection_failures_are_told_apart(self):
+        text = self.SERVER_TEXT
+        certificate = ssl.SSLCertVerificationError(1, text)
+        certificate.verify_code = 62
+        for error, expected in (
+            (socket.gaierror(-2, text), "server name could not be resolved (gaierror)"),
+            (certificate, "TLS certificate was not accepted (SSLCertVerificationError, code 62)"),
+            (ssl.SSLError(1, text), "TLS failed (SSLError)"),
+            (TimeoutError(text), "no answer in time (TimeoutError)"),
+            (ConnectionRefusedError(111, text), "the connection failed (ConnectionRefusedError)"),
+            (mail.imaplib.IMAP4.abort(text), "connection was lost (abort)"),
+            (mail.imaplib.IMAP4.error(text), "rejected a command or sent an unusable answer (error)"),
+            (RuntimeError(text), "unexpected error (RuntimeError)"),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(self.serve(Mock(side_effect=error)).split("failed: ", 1)[0],
+                                 "sendless-mcp: example: list_inbox ")
+                self.assertIn(expected, self.serve(Mock(side_effect=error)))
+
+    def test_login_failures_are_told_apart(self):
+        error, abort = mail.imaplib.IMAP4.error, mail.imaplib.IMAP4.abort
+        for raised, expected in (
+            (error(self.SERVER_TEXT), "refused the login (LoginRefused)"),
+            (abort(self.SERVER_TEXT), "connection was lost (abort)"),
+            (UnicodeEncodeError("ascii", self.SECRET, 9, 10, "x"), "characters that cannot be sent (LoginNotSent)"),
+        ):
+            with self.subTest(raised=raised):
+                imap = Mock()
+                imap.login.side_effect = raised
+                self.assertIn(expected, self.serve(lambda: mail.log_in(imap, self.SECRET)))
+
+    def test_lost_connection_behind_an_error_for_the_agent_is_logged(self):
+        def lost(request, connect):
+            raise mail.MailError("Both versions may exist.") from TimeoutError(self.SERVER_TEXT)
+
+        with patch("sys.stderr", new_callable=io.StringIO) as log, patch.object(mail, "dispatch", lost):
+            reply = json.loads(serve_bytes([b'{"name":"update_draft","arguments":{}}\n'], Mock()))
+        self.assertEqual(reply["error"], "Both versions may exist.")
+        self.assertEqual(log.getvalue(),
+                         "sendless-mcp: example: update_draft failed: no answer in time (TimeoutError)\n")
+
+    def test_request_content_is_never_logged(self):
+        for request in (b'{"name": "x\\u001b[2J", "arguments": {"body": "server text"}\n', b"server text\n"):
+            with self.subTest(request=request):
+                self.assertIn("example: request failed: the client's request could not be read (JSONDecodeError)",
+                              self.serve(Mock(), request))
+
+    def test_errors_for_the_agent_are_not_logged_and_a_broken_log_does_not_hide_the_answer(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as log:
+            reply = json.loads(serve_bytes([b'{"name":"send","arguments":{}}\n'], Mock()))
+        self.assertEqual((reply, log.getvalue()), ({"error": "Unsupported mail operation."}, ""))
+        with patch("sys.stderr", Mock(write=Mock(side_effect=BrokenPipeError))):
+            reply = json.loads(serve_bytes([b'{"name":"list_inbox","arguments":{}}\n'], Mock(side_effect=OSError)))
+        self.assertIn("system log", reply["error"])
+
+
+class StdioTests(unittest.TestCase):
+    """One bad request line must not cost the agent all its mail tools."""
+
+    def replies(self, *lines):
+        stdin, stdout = Mock(buffer=io.BytesIO(b"".join(lines))), Mock(buffer=io.BytesIO())
+        with patch("sys.stdin", stdin), patch("sys.stdout", stdout):
+            mail.stdio()
+        return [json.loads(line) for line in stdout.buffer.getvalue().splitlines()]
+
+    def test_client_goes_on_after_a_line_it_cannot_serve(self):
+        ping = b'{"jsonrpc":"2.0","id":9,"method":"ping"}\n'
+        long_call = json.dumps({"jsonrpc": "2.0", "method": "tools/call", "params": {
+            "name": "save_draft", "arguments": {"to": "bob@example.org", "subject": "x", "body": "y" * 170_000},
+        }, "id": 7}).encode("ascii") + b"\n"
+        with patch.object(mail, "call_broker") as broker:
+            for name, line, answer in (
+                ("too long", long_call, (7, -32600)),
+                ("far too long", b"x" * (mail.REFUSED_REQUEST_LIMIT + 100_000) + b"\n", (None, -32700)),
+                ("not JSON", b"{oops\n", (None, -32700)),
+                ("deeply nested", b"[" * 100_000 + b"\n", (None, -32700)),
+            ):
+                with self.subTest(name=name):
+                    first, second = self.replies(line, ping)
+                    self.assertEqual((first["id"], first["error"]["code"]), answer)
+                    self.assertEqual(second, {"jsonrpc": "2.0", "id": 9, "result": {}})
+            self.assertIn("160,000 bytes", self.replies(long_call)[0]["error"]["message"])
+            self.assertEqual(self.replies(ping, b'{"id":1'), [
+                {"jsonrpc": "2.0", "id": 9, "result": {}},
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid request line."}},
+            ])
+            broker.assert_not_called()
 
 
 def serve_bytes(chunks, connect, pause=0.0):

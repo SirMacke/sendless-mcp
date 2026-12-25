@@ -40,7 +40,10 @@
 - **Junk.** `set_junk` only flags the message. It never moves it to the Junk
   folder, which many providers purge automatically.
 - **Errors.** IMAP server replies are never passed to the agent. Errors are
-  fixed, generic messages.
+  fixed, generic messages. For the administrator, the broker logs the tool name,
+  the kind of failure and the Python exception class, but never the server's
+  reply, mail content or the password
+  ([Troubleshooting](configuration.md#troubleshooting)).
 - **Socket access.** The socket group decides who can use the mailbox. Anyone
   who can connect to the socket can use every tool on it.
 - **Message-IDs.** Generated Message-IDs look like
