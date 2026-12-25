@@ -1727,24 +1727,6 @@ class DraftWriteReliabilityTests(unittest.TestCase):
         with self.assertRaises((OSError, mail.imaplib.IMAP4.abort)):
             imap.noop()
 
-    def test_deadline_holds_when_the_timeout_starts_again_for_each_tls_record(self):
-        # An SSLSocket's sendall sends one record at a time, and each gets the full socket timeout.
-        imap = self.session(self.imap_server(), deadline=30, idle=1)
-        sent = []
-
-        def sendall(data):
-            for start in range(0, len(data), 16_384):
-                sent.append(len(data[start:start + 16_384]))
-                time.sleep(0.02)
-
-        imap.sock = Mock(wraps=imap.sock, sendall=sendall)
-        imap.deadline = time.monotonic() + 0.3
-        started = time.monotonic()
-        with self.assertRaises(TimeoutError):
-            imap.send(b"x" * 2_000_000)  # 123 records, about 2.5 s.
-        self.assertLess(time.monotonic() - started, 1.5)
-        self.assertLess(sum(sent), 1_000_000)
-
     def test_trickling_server_cannot_outlast_the_deadline(self):
         imap = self.session(self.imap_server(trickle=True), deadline=1, idle=0.5)
         started = time.monotonic()

@@ -67,7 +67,6 @@ IMAP_TIMEOUT = 8
 # response, this ends before the client's DRAFT_CALL_TIMEOUT, so the agent hears
 # the outcome of a slow draft write.
 SESSION_DEADLINE = 160
-TLS_RECORD = 16_384  # The most data one TLS record holds.
 IMAP_LINE_LIMIT = 1_000_000  # As in imaplib.
 # A request line longer than REQUEST_LIMIT may only be long because of base64 data,
 # which has none of these characters. Capping them keeps json.loads at a few MiB.
@@ -489,14 +488,13 @@ class SessionLimits:
         return line
 
     def send(self, data):
-        # At most one TLS record at a time: over TLS, sendall gives each record the full socket timeout again.
         with memoryview(data) as view:
-            for start in range(0, len(view), TLS_RECORD):
+            for start in range(0, len(view), 1_048_576):
                 remaining = self.deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("The data was not sent in time.")
                 self.sock.settimeout(min(self.reader.raw.idle, remaining))
-                super().send(view[start:start + TLS_RECORD])
+                super().send(view[start:start + 1_048_576])
 
     def append(self, *args):
         """Only the session's deadline limits an upload and the waits around it."""
