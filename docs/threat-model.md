@@ -35,10 +35,12 @@ consequences. sendless-mcp limits what any sequence of tool calls can do:
   revision and the backup and then removes the old version. Revisions and
   backups are matched by exact Message-ID and content, and a backup marked
   `\Deleted` is never reused. Just before the removal it checks again that
-  the backup is still in Trash and not `\Deleted`. Remaining gap: IMAP has no
-  transaction across folders, so another client that deletes the backup in
-  the few commands between that check and the `UID EXPUNGE` leaves the old
-  version in neither folder.
+  the backup is still in Trash and the revision still in Drafts, neither
+  `\Deleted`. FETCH data is read only from the response carrying the
+  requested UID, so unsolicited FETCH responses for other messages are
+  ignored. Remaining gap: IMAP has no transaction across folders, so another
+  client that deletes the backup or the revision in the few commands between
+  those checks and the `UID EXPUNGE` leaves the old version in neither folder.
 - **Attachments from one folder only.** The client attaches files only from a
   private 0700 outbox folder. It refuses symlinks, hard links and hidden files.
 

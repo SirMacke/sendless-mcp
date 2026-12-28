@@ -24,10 +24,11 @@
   so it stays out of the conversation. To restore it, copy its text into the
   current draft. Moving it back to Drafts does not make it a draft or a reply
   again. Drafts over 30 MiB cannot be backed up this way, so they cannot be
-  revised. The broker checks that the copy is still in Trash just before it
-  removes the old version, but IMAP has no transaction across folders: if
-  another mail client deletes the copy or empties Trash in those last few
-  commands, the old version is lost.
+  revised. The broker checks that the copy is still in Trash, and the
+  revision still in Drafts, just before it removes the old version, but IMAP
+  has no transaction across folders: if another mail client deletes the copy,
+  empties Trash or deletes the revision in those last few commands, the old
+  version is lost.
 - **Mailspring may show the old draft for one more sync pass** (about two
   minutes) after a revision, in the conversation and the Drafts list. Its
   copy in Drafts is gone, and Mailspring removes it on the next pass.

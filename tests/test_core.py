@@ -525,7 +525,11 @@ class FakeDraftsImap:
     draft; it writes there only with APPEND. The append options
     (fail_append, appenduid, after_append) apply to Drafts, and the trash_*
     options to the backup. drop_append and trash_drop_append answer OK without
-    storing the message. after_trash_search runs after each SEARCH in Trash.
+    storing the message. after_trash_search runs after each SEARCH in Trash,
+    after_select after each SELECT. unsolicited_fetch rows come before every
+    FETCH reply, as a server may send FETCH responses for other messages
+    (RFC 3501 7.4.2). trash_append_header is prepended to each message APPENDed
+    to Trash, as by a server that adds a header on delivery.
     """
 
     def __init__(self, drafts=(), inbox=(), capabilities=b"IMAP4rev1 UIDPLUS MOVE", trash=True):
@@ -549,6 +553,9 @@ class FakeDraftsImap:
         self.expunge_keeps = False
         self.after_append = None
         self.after_trash_search = None
+        self.after_select = None
+        self.unsolicited_fetch = []
+        self.trash_append_header = b""
 
     @staticmethod
     def message(raw, *flags):
@@ -570,6 +577,8 @@ class FakeDraftsImap:
     def select(self, folder, readonly=True):
         self.calls.append(("SELECT", folder, readonly))
         self.selected, self.readonly = folder, readonly
+        if self.after_select:
+            self.after_select(self, folder)
         return ("OK", [str(len(self.folders[folder])).encode("ascii")])
 
     def response(self, name):
@@ -592,6 +601,8 @@ class FakeDraftsImap:
             return ("NO", [b"Quota exceeded"])
         if self.trash_drop_append if trash else self.drop_append:
             return ("OK", [b"APPEND completed"])
+        if trash:
+            payload = self.trash_append_header + payload
         uid = self.store_new(folder, self.message(payload, *mail.imaplib.ParseFlags(b"FLAGS " + flags.encode())))
         if self.trash_appenduid if trash else self.appenduid:
             self.codes.setdefault("APPENDUID", []).append(self.validity[folder] + b" %d" % uid)
@@ -607,24 +618,8 @@ class FakeDraftsImap:
         self.calls.append(("TRASH " + command if in_trash else command, *args))
         box = self.folders[self.selected]
         if command == "FETCH":
-            uid, items = int(args[0]), args[1]
-            if uid not in box:
-                return ("OK", [None])
-            item = box[uid]
-            if items == "(INTERNALDATE)":
-                return ("OK", [b'1 (UID %d INTERNALDATE "%s")' % (uid, self.internaldate)])
-            if items == "(UID FLAGS RFC822.SIZE)":
-                flags = b" ".join(sorted(item["flags"]))
-                return ("OK", [b"1 (UID %d FLAGS (%s) RFC822.SIZE %d)" % (uid, flags, len(item["raw"]))])
-            if "BODY.PEEK[]" in items:
-                raw, size = item["raw"], len(item["raw"])
-                if partial := re.search(r"BODY\.PEEK\[\]<0\.(\d+)>", items):
-                    raw = raw[:int(partial[1])]
-                # A server may send the items in any order; FLAGS comes after the literal here.
-                tail = b" FLAGS (%s))" % b" ".join(sorted(item["flags"])) if "FLAGS" in items else b")"
-                return ("OK", [(b"1 (UID %d RFC822.SIZE %d BODY[]<0> {%d}" % (uid, size, len(raw)), raw), tail])
-            header = item["raw"].split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
-            return ("OK", [(b"1 (UID %d BODY[HEADER] {%d}" % (uid, len(header)), header), b")"])
+            status, rows = self.fetch(box, int(args[0]), args[1])
+            return (status, [*self.unsolicited_fetch, *rows])
         if command == "SEARCH":
             criteria = args[1:]
             if criteria[:1] == ("UID",):
@@ -664,6 +659,25 @@ class FakeDraftsImap:
                 del box[uid]
             return ("OK", [None])
         raise AssertionError(f"Unexpected IMAP command {command}")
+
+    def fetch(self, box, uid, items):
+        if uid not in box:
+            return ("OK", [None])
+        item = box[uid]
+        if items in ("(INTERNALDATE)", "(UID INTERNALDATE)"):
+            return ("OK", [b'1 (UID %d INTERNALDATE "%s")' % (uid, self.internaldate)])
+        if items == "(UID FLAGS RFC822.SIZE)":
+            flags = b" ".join(sorted(item["flags"]))
+            return ("OK", [b"1 (UID %d FLAGS (%s) RFC822.SIZE %d)" % (uid, flags, len(item["raw"]))])
+        if "BODY.PEEK[]" in items:
+            raw, size = item["raw"], len(item["raw"])
+            if partial := re.search(r"BODY\.PEEK\[\]<0\.(\d+)>", items):
+                raw = raw[:int(partial[1])]
+            # A server may send the items in any order; FLAGS comes after the literal here.
+            tail = b" FLAGS (%s))" % b" ".join(sorted(item["flags"])) if "FLAGS" in items else b")"
+            return ("OK", [(b"1 (UID %d RFC822.SIZE %d BODY[]<0> {%d}" % (uid, size, len(raw)), raw), tail])
+        header = item["raw"].split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+        return ("OK", [(b"1 (UID %d BODY[HEADER] {%d}" % (uid, len(header)), header), b")"])
 
     @staticmethod
     def assertion(condition):
@@ -1076,6 +1090,95 @@ class UpdateDraftTests(unittest.TestCase):
                 with self.assertRaisesRegex(mail.MailError, "Trash copy"):
                     self.update()
                 self.assertEqual(sorted(self.drafts(server)), [42, 100])
+
+    def test_revision_removed_during_the_trash_recheck_keeps_the_old_draft(self):
+        # Another client removes, or marks \Deleted, the revision while Trash is selected for the
+        # backup's recheck. The old draft must not be expunged: it would leave Drafts empty.
+        for name, change in (("expunged", lambda imap: imap.folders['"Drafts"'].pop(100)),
+                             ("deleted", lambda imap: imap.folders['"Drafts"'][100]["flags"].add(rb"\Deleted"))):
+            with self.subTest(name=name):
+                server = self.server()
+                trash_selects = []
+
+                def remove_revision(imap, folder, change=change):
+                    if folder == '"Trash"':
+                        trash_selects.append(folder)
+                        if len(trash_selects) == 2:  # The first looks for an earlier backup.
+                            change(imap)
+                server.after_select = remove_revision
+                with self.assertRaisesRegex(mail.MailError, "revised draft left Drafts"):
+                    self.update()
+                self.assertIn(42, self.drafts(server))
+                self.assertEqual(self.drafts(server)[42]["flags"], {rb"\Draft"})
+                self.assertFalse([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")])
+
+                # The retry saves a new revision and reuses the backup.
+                server.after_select = None
+                updated = self.update()
+                self.assertEqual(updated["status"], "updated")
+                self.assertEqual([uid for uid, item in self.drafts(server).items()
+                                  if rb"\Deleted" not in item["flags"]], [101])
+                assert_backup_of(self, server, draft_bytes())
+
+    def test_unsolicited_fetch_responses_for_other_messages_are_ignored(self):
+        # RFC 3501 7.4.2: a server may send FETCH responses for other messages, for example the
+        # \Deleted flag another client set. They must not count against the backup or the revision.
+        for name, row in (("without UID", rb"7 (FLAGS (\Seen \Deleted))"),
+                          ("with UID", rb"7 (UID 99 FLAGS (\Seen \Deleted) RFC822.SIZE 3)")):
+            with self.subTest(name=name):
+                server = self.server()
+                server.set_appenduid(False)
+                server.unsolicited_fetch = [row]
+                updated = self.update()
+                self.assertEqual((updated["status"], updated["draft"]), ("updated", "example:drafts:10:100"))
+                self.assertEqual(list(self.drafts(server)), [100])
+                assert_backup_of(self, server, draft_bytes())
+
+                # An existing backup is reused too, not saved a second time.
+                server = self.server()
+                server.folders['"Trash"'][7] = FakeDraftsImap.message(
+                    mail.trash_backup(draft_bytes(), BACKUP_DATE), rb"\Seen")
+                server.unsolicited_fetch = [row]
+                self.assertEqual(self.update()["status"], "updated")
+                self.assertFalse([entry for entry in server.calls if entry[:2] == ("APPEND", '"Trash"')])
+
+    def test_message_id_with_a_comment_is_recognised(self):
+        # RFC 5322 allows CFWS around a msg-id. A client that saved the revision with a comment
+        # after its Message-ID still holds the revision, so a retry must not append another.
+        wire, message_id, _ = mail.compose_draft(None, **self.ARGS)
+        for value in (f"{message_id} (saved by client)", f"(saved) {message_id}", f"\r\n {message_id} (a (nested) \\) one)"):
+            with self.subTest(value=value):
+                commented = wire.replace(f"Message-ID: {message_id}".encode(), f"Message-ID: {value}".encode())
+                self.assertNotEqual(commented, wire)
+                self.assertEqual(mail.header_message_id(commented), message_id)
+                server = self.server()
+                self.drafts(server)[43] = FakeDraftsImap.message(commented, rb"\Draft")
+                updated = self.update()
+                self.assertEqual((updated["status"], updated["draft"]), ("updated", "example:drafts:10:43"))
+                self.assertEqual(list(self.drafts(server)), [43])
+                self.assertFalse([entry for entry in server.calls if entry[:2] == ("APPEND", '"Drafts"')])
+        for value in ("<other@example.org> (" + message_id + ")", message_id + " " + message_id,
+                      message_id + " (unclosed", message_id[:-1], "x" + message_id):
+            with self.subTest(value=value):
+                self.assertNotEqual(mail.header_message_id(f"Message-ID: {value}\r\n\r\n".encode()), message_id)
+
+    def test_server_that_changes_the_backup_on_append_still_confirms_it_by_appenduid(self):
+        # Some servers add a header to an APPENDed message. APPENDUID names the stored backup, so its
+        # size is not expected to equal the bytes sent.
+        server = self.server()
+        server.trash_append_header = b"X-Delivered: by the server\r\n"
+        updated = self.update()
+        self.assertEqual((updated["status"], updated["draft"]), ("updated", "example:drafts:10:100"))
+        self.assertEqual(list(self.drafts(server)), [100])
+        self.assertEqual(len(trash_backups(server)), 1)
+
+        # A backup deleted before the old draft goes still keeps the old draft.
+        server = self.server()
+        server.trash_append_header = b"X-Delivered: by the server\r\n"
+        server.after_append = lambda imap: imap.folders['"Trash"'][100]["flags"].add(rb"\Deleted")
+        with self.assertRaisesRegex(mail.MailError, "Trash copy"):
+            self.update()
+        self.assertEqual(sorted(self.drafts(server)), [42, 100])
 
     def test_backup_of_an_exactly_30_mib_draft_is_confirmed_without_appenduid(self):
         # The backup's headers are longer than the draft's, so it is over 30 MiB.

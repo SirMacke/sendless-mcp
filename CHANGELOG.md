@@ -39,9 +39,18 @@ All notable changes are listed here. The project follows
   30 MiB.
 - Just before the old draft is removed, `update_draft` checks that its backup
   is still in Trash and not `\Deleted`; otherwise both versions stay in Drafts
-  and a retry saves a new backup. IMAP has no transaction across folders, so a
-  backup deleted by another client in the last few commands of a call is not
-  caught.
+  and a retry saves a new backup. It then checks that the revision is still in
+  Drafts and not `\Deleted`; otherwise the old draft stays too. IMAP has no
+  transaction across folders, so a backup or revision deleted by another
+  client in the last few commands of a call is not caught.
+- A backup confirmed by `APPENDUID` is not expected to keep the size of the
+  bytes sent, since some servers add a header on `APPEND`.
+- FETCH data is read only from the response that carries the requested UID.
+  An unsolicited FETCH response for another message (RFC 3501 7.4.2), such as
+  its `\Deleted` flag, no longer makes a valid backup look deleted.
+- A Message-ID with a comment or folding around it, such as
+  `<id@example.org> (saved by client)`, is recognised, so a retry reuses such
+  a revision instead of saving another draft with the same Message-ID.
 - A backup of a draft without a Date header gets the old draft's INTERNALDATE
   as its Date, so every retry's backup is the same message to Mailspring,
   whose message id hashes the Date.

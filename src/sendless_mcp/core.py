@@ -631,6 +631,45 @@ def search_drafts(imap, field, query, limit=10, before=None):
     return search_folder(imap, "drafts", field, query, limit, before)
 
 
+FETCH_START = re.compile(rb"[0-9]+ \(")
+
+
+def fetch_responses(rows):
+    """(text outside literals, [literals]) of each FETCH response, in order.
+
+    imaplib returns every untagged FETCH response since the command was sent,
+    including unsolicited ones for other messages (RFC 3501 7.4.2). A response
+    with a literal arrives as (text, literal) tuples and then the text after
+    its last literal, which never starts with a message number.
+    """
+    responses, continued = [], False
+    for row in rows:
+        text, literal = row if isinstance(row, tuple) else (row, None)
+        if not isinstance(text, bytes):
+            continued = False
+            continue
+        if continued and not FETCH_START.match(text):
+            responses[-1][0] += text
+        else:
+            responses.append([text, []])
+        if literal is not None:
+            responses[-1][1].append(literal)
+        continued = literal is not None
+    return responses
+
+
+def fetch_uid(imap, uid, items):
+    """(text, literals) of this UID's own FETCH response, or None if the message is gone.
+
+    Every data item is read from the one response that carries this UID, never
+    from responses for other messages.
+    """
+    for text, literals in fetch_responses(result(imap.uid("FETCH", uid, f"(UID {items})"))):
+        if (match := UID.search(text)) and match[1] == uid.encode("ascii"):
+            return text, literals
+    return None
+
+
 def fetch_message(imap, uid, fields):
     for item in result(imap.uid("FETCH", uid, f"({fields})")):
         if isinstance(item, tuple):
@@ -978,11 +1017,42 @@ def draft_state(imap, uid):
     return None
 
 
+def skip_cfws(value, index):
+    """The index after any folding white space and comments (RFC 5322 CFWS), or None if a comment is unclosed."""
+    depth = 0
+    while index < len(value):
+        char = value[index]
+        if depth and char == "\\":
+            index += 1  # A quoted-pair inside a comment.
+        elif char == "(":
+            depth += 1
+        elif depth and char == ")":
+            depth -= 1
+        elif not depth and not char.isspace():
+            return index
+        index += 1
+    return None if depth else index
+
+
 def header_message_id(raw):
-    """The message's one Message-ID, or None if it has none or several."""
+    """The message's one Message-ID as <id-left@id-right>, or None if it has none, several, or no valid one.
+
+    CFWS and comments around the msg-id are ignored; the <...> is returned as stored.
+    """
     end, _ = split_headers(raw, 0, len(raw))
-    values = BytesParser(policy=policy.default).parsebytes(raw[:end] + b"\r\n", headersonly=True).get_all("Message-ID")
-    return str(values[0]).strip() if values and len(values) == 1 else None
+    # compat32 returns the raw value; the default policy repairs malformed IDs.
+    values = BytesParser(policy=policy.compat32).parsebytes(raw[:end] + b"\r\n", headersonly=True).get_all("Message-ID")
+    if not values or len(values) != 1 or not isinstance(values[0], str):
+        return None
+    value = values[0]
+    start = skip_cfws(value, 0)
+    if start is None or not value.startswith("<", start):
+        return None
+    close = value.find(">", start)
+    if close < 0 or skip_cfws(value, close + 1) != len(value):
+        return None
+    message_id = value[start:close + 1]
+    return message_id if MESSAGE_ID.fullmatch(message_id) else None
 
 
 def matching_drafts(imap, message_id):
@@ -993,9 +1063,8 @@ def matching_drafts(imap, message_id):
     # SEARCH HEADER matches substrings, for example the ID in another draft's header comment.
     exact = []
     for uid in (value.decode("ascii") for value in ids):
-        rows = result(imap.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"))
-        header = next((row[1] for row in rows if isinstance(row, tuple)), None)  # None: gone since the SEARCH.
-        if header is not None and header_message_id(header) == message_id:
+        fetched = fetch_uid(imap, uid, "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]")  # None: gone since the SEARCH.
+        if fetched and len(fetched[1]) == 1 and header_message_id(fetched[1][0]) == message_id:
             exact.append(uid)
     return exact
 
@@ -1131,7 +1200,10 @@ def draft_content(raw):
 
 def fetch_whole_draft(imap, uid):
     """The complete stored message, or None if it is larger than DRAFT_BYTES_LIMIT (30 MiB)."""
-    metadata, raw = fetch_message(imap, uid, f"RFC822.SIZE BODY.PEEK[]<0.{DRAFT_BYTES_LIMIT}>")
+    fetched = fetch_uid(imap, uid, f"RFC822.SIZE BODY.PEEK[]<0.{DRAFT_BYTES_LIMIT}>")
+    if fetched is None or len(fetched[1]) != 1:
+        raise MailError("The message is no longer in the selected folder.")
+    metadata, (raw,) = fetched
     size = SIZE.search(metadata)
     if not size or int(size[1]) != len(raw) or len(raw) > DRAFT_BYTES_LIMIT:
         return None
@@ -1267,36 +1339,34 @@ INTERNALDATE = re.compile(rb'INTERNALDATE "([ \d]?\d)-([A-Za-z]{3})-(\d{4}) (\d\
 
 def internal_date(imap, uid):
     """The message's INTERNALDATE as an RFC 5322 date, or None. It is the same on every retry."""
-    for row in result(imap.uid("FETCH", uid, "(INTERNALDATE)")):
-        if isinstance(row, bytes) and (match := INTERNALDATE.search(row)):
-            day, month, year, hour, minute, second, sign, zone_hours, zone_minutes = match.groups()
-            if month.decode("ascii").title() not in MONTHS:
-                return None
-            offset = timedelta(hours=int(zone_hours), minutes=int(zone_minutes)) * (-1 if sign == b"-" else 1)
-            try:
-                return format_datetime(datetime(int(year), MONTHS.index(month.decode("ascii").title()) + 1,
-                                                int(day), int(hour), int(minute), int(second),
-                                                tzinfo=timezone(offset)))
-            except ValueError:
-                return None
-    return None
+    fetched = fetch_uid(imap, uid, "INTERNALDATE")
+    match = INTERNALDATE.search(fetched[0]) if fetched else None
+    if not match:
+        return None
+    day, month, year, hour, minute, second, sign, zone_hours, zone_minutes = match.groups()
+    if month.decode("ascii").title() not in MONTHS:
+        return None
+    offset = timedelta(hours=int(zone_hours), minutes=int(zone_minutes)) * (-1 if sign == b"-" else 1)
+    try:
+        return format_datetime(datetime(int(year), MONTHS.index(month.decode("ascii").title()) + 1,
+                                        int(day), int(hour), int(minute), int(second),
+                                        tzinfo=timezone(offset)))
+    except ValueError:
+        return None
 
 
 def stored_backup(imap, uid, backup):
     r"""Whether this Trash message is exactly the backup and not marked \Deleted.
 
-    FLAGS comes in the same FETCH as the bytes, so a backup that another client
-    deleted after the SEARCH is not taken for the undo copy. The read is bounded
-    by the backup's own length, which can be a little over the 30 MiB draft limit.
+    FLAGS comes in the same FETCH response as the bytes, so a backup that another
+    client deleted after the SEARCH is not taken for the undo copy. Responses
+    for other messages are ignored. The read is bounded by the backup's own
+    length, which can be a little over the 30 MiB draft limit.
     """
-    rows = result(imap.uid("FETCH", uid, f"(FLAGS RFC822.SIZE BODY.PEEK[]<0.{len(backup)}>)"))
-    raw, metadata = None, b""
-    for row in rows:
-        if isinstance(row, tuple):
-            metadata += b" " + row[0]
-            raw = row[1] if raw is None else raw
-        elif isinstance(row, bytes):
-            metadata += b" " + row
+    fetched = fetch_uid(imap, uid, f"FLAGS RFC822.SIZE BODY.PEEK[]<0.{len(backup)}>")
+    if fetched is None or len(fetched[1]) != 1:
+        return False
+    metadata, (raw,) = fetched
     flags = re.search(rb"\bFLAGS \(([^()]*)\)", metadata, re.IGNORECASE)
     size = SIZE.search(metadata)
     return (raw == backup and size is not None and int(size[1]) == len(backup)
@@ -1328,7 +1398,9 @@ def save_trash_backup(imap, trash, raw, date=None):
     already saved is reused, so a retry does not leave a second one. Trash is
     only ever selected read-only. Nothing is changed in Drafts until the
     backup is confirmed, by APPENDUID or by finding its exact bytes in Trash.
-    Returns the backup's (UIDVALIDITY, UID, size) for backup_kept.
+    Returns the backup's (UIDVALIDITY, UID, size) for backup_kept. The size is
+    None for an APPENDUID: a server may change a message it stores, for
+    example by adding a header, and the UID already names the stored backup.
     """
     backup, message_id = trash_backup(raw, date), backup_message_id(raw)
     if found := find_backup(imap, trash, message_id, backup):
@@ -1337,7 +1409,7 @@ def save_trash_backup(imap, trash, raw, date=None):
     result(imap.append(trash, r"(\Seen)", None, backup))
     code = response_code(imap, "APPENDUID")
     if len(code) == 2 and all(value.isdigit() for value in code):
-        return code[0].decode("ascii"), code[1].decode("ascii"), len(backup)
+        return code[0].decode("ascii"), code[1].decode("ascii"), None
     if found := find_backup(imap, trash, message_id, backup):
         return (*found, len(backup))
     raise MailError("The IMAP server did not confirm the Trash copy.")
@@ -1346,16 +1418,17 @@ def save_trash_backup(imap, trash, raw, date=None):
 def backup_kept(imap, trash, location):
     r"""Whether the backup is still in Trash and not marked \Deleted, checked just before the old draft goes.
 
-    A UID's bytes never change within one UIDVALIDITY, so existence, flags and
-    size are enough. IMAP has no transaction across folders: another client can
-    still delete the backup in the few commands between this check and the old
-    draft's UID EXPUNGE, and the old version is then in neither folder.
+    A UID's bytes never change within one UIDVALIDITY, so existence, flags and,
+    for a backup found by its bytes, size are enough. IMAP has no transaction
+    across folders: another client can still delete the backup in the few
+    commands between this check and the old draft's UID EXPUNGE, and the old
+    version is then in neither folder.
     """
     validity, uid, size = location
     if select_folder(imap, trash) != validity:
         return False
     state = draft_state(imap, uid)
-    return state is not None and rb"\deleted" not in state[0] and state[1] == size
+    return state is not None and rb"\deleted" not in state[0] and size in (None, state[1])
 
 
 def clear_deleted(imap, uid):
@@ -1484,14 +1557,21 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
     saved = [value for value in reuse if value in found and value != uid and same_content(imap, value, expected)]
     if not saved:
         raise MailError("The IMAP server did not confirm the revised draft. The previous draft was left in place.")
-    entry = with_attachments({"draft": f"{MAILBOX.key}:drafts:{validity}:{max(saved, key=int)}",
+    revision = max(saved, key=int)
+    entry = with_attachments({"draft": f"{MAILBOX.key}:drafts:{validity}:{revision}",
                               "message_id": message_id, "from": sender}, files)
     # Another client may have deleted the backup since it was confirmed; then it is no undo copy.
     if not backup_kept(imap, trash, backup):
-        raise MailError("The revised draft was saved, but the Trash copy of the previous draft is gone, so the "
-                        "previous draft was left in place. Retry the same update to finish.")
+        raise MailError("The revised draft was saved, but the Trash copy of the previous draft is no longer in Trash "
+                        "or is marked deleted, so the previous draft was left in place. Retry the same update to finish.")
     if select_folder(imap, drafts, readonly=False) != validity:
         raise MailError("The Drafts folder changed during the revision. Both versions may remain.")
+    # Another client may also have removed the revision while Trash was selected. Like the backup check,
+    # this leaves a window of a few commands before the old draft's UID EXPUNGE.
+    revised = draft_state(imap, revision)
+    if revised is None or rb"\deleted" in revised[0]:
+        raise MailError("The revised draft left Drafts during the call, so the previous draft was left in place. "
+                        "A mail client may have sent or deleted it: check Drafts and Sent before retrying.")
     outcome = remove_replaced_draft(imap, uid, before)
     if outcome == "changed":
         entry = {**entry, "status": "saved_previous_kept", "previous": draft,

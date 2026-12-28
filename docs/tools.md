@@ -86,15 +86,18 @@ If a call fails after the revision is saved (a dropped connection, or the
 server did not remove the old version), both versions are in Drafts. Retry the
 same update: it finds the saved revision and the Trash backup by Message-ID and
 content, saves neither again, and removes the old version. A Message-ID must
-match exactly, not just appear in the header, and a backup marked deleted is
-not reused.
+match exactly, not just appear in the header (a comment next to it is
+ignored), and a backup marked deleted is not reused.
 
 Just before it removes the old version, `update_draft` checks that the backup
-is still in Trash and not marked deleted. If it is gone, the call fails with
-both versions in Drafts, and a retry saves a new backup. IMAP has no
-transaction across folders: if another mail client deletes the backup from
-Trash between that check and the old version's removal (a few commands), the
-old version is in neither folder.
+is still in Trash and not marked deleted. If it is not, the call fails with
+both versions in Drafts, and a retry saves a new backup. It then checks that
+the revision is still in Drafts and not marked deleted. If it is not, the call
+fails and the old version stays; check Drafts and Sent before retrying, since
+a mail client may have sent the revision. IMAP has no transaction across
+folders: if another mail client deletes the backup from Trash, or the revision
+from Drafts, between those checks and the old version's removal (a few
+commands), the old version is in neither folder.
 
 Size limits and draft-editing caveats are in
 [Limits and security notes](security.md).
