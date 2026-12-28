@@ -50,3 +50,14 @@ sync passes in between.
 | second revision, one pass later | count 4, 2 hidden | count 2, 0 hidden |
 
 With 1.8.1 each backup is a separate "Replaced draft: Re: Quote request" thread in Trash.
+
+## Live check in Mailspring
+
+`live_check.py` runs the same flow on a real mailbox that Mailspring syncs, on one
+disposable thread: `run` APPENDs a self-addressed test message to the Inbox (nothing is
+sent), saves a reply draft and revises it twice; `inspect` reads Mailspring's
+`edgehill.db` read-only and reports what shares the conversation; `cleanup` deletes, by
+UID, only the test message, the draft and its "Replaced draft:" backups, after checking
+each one's subject and Message-ID. The IMAP password is read from
+`SENDLESS_CHECK_PASSWORD`. It runs on Windows (Python 3.11 or later) as well. All three
+steps were run against the engine harness's fake server on 2026-12-28.
