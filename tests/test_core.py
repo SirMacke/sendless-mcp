@@ -488,8 +488,10 @@ def serve_bytes(chunks, connect, pause=0.0):
 class FakeDraftsImap:
     """A small stateful IMAP server for the fixed commands update_draft sends.
 
-    UID commands sent while Trash is selected are recorded as "TRASH <command>",
-    so assertions about Drafts are not mixed up with the Trash copy's flags.
+    UID commands sent while Trash is selected are recorded as "TRASH <command>".
+    update_draft should send none: its Trash backup is a single APPEND. The
+    append options (fail_append, appenduid, after_append) apply to Drafts, and
+    the trash_* options to the backup.
     """
 
     def __init__(self, drafts=(), inbox=(), capabilities=b"IMAP4rev1 UIDPLUS MOVE", trash=True):
@@ -503,17 +505,12 @@ class FakeDraftsImap:
         self.selected = None
         self.calls = []
         self.fail_append = False
-        self.fail_copy = False
-        self.copyuid = True
         self.appenduid = True
+        self.fail_trash_append = False
+        self.trash_appenduid = True
         self.fail_expunge = False
         self.expunge_keeps = False
         self.after_append = None
-        self.copy_validity = None
-        self.fail_trash_store = False
-        self.trash_keeps_draft = False
-        self.fail_trash_seen = False
-        self.copy_size = None
 
     @staticmethod
     def message(raw, *flags):
@@ -548,12 +545,13 @@ class FakeDraftsImap:
 
     def append(self, folder, flags, date, payload):
         self.calls.append(("APPEND", folder, flags))
-        if self.fail_append:
+        trash = folder == '"Trash"'
+        if self.fail_trash_append if trash else self.fail_append:
             return ("NO", [b"Quota exceeded"])
         uid = self.store_new(folder, self.message(payload, *mail.imaplib.ParseFlags(b"FLAGS " + flags.encode())))
-        if self.appenduid:
+        if self.trash_appenduid if trash else self.appenduid:
             self.codes.setdefault("APPENDUID", []).append(self.validity[folder] + b" %d" % uid)
-        if self.after_append:
+        if self.after_append and not trash:
             self.after_append(self)
         return ("OK", [b"APPEND completed"])
 
@@ -571,8 +569,7 @@ class FakeDraftsImap:
             item = box[uid]
             if items == "(UID FLAGS RFC822.SIZE)":
                 flags = b" ".join(sorted(item["flags"]))
-                size = self.copy_size if in_trash and self.copy_size else len(item["raw"])
-                return ("OK", [b"1 (UID %d FLAGS (%s) RFC822.SIZE %d)" % (uid, flags, size)])
+                return ("OK", [b"1 (UID %d FLAGS (%s) RFC822.SIZE %d)" % (uid, flags, len(item["raw"]))])
             if "BODY.PEEK[]" in items:
                 raw = item["raw"]
                 return ("OK", [(b"1 (UID %d RFC822.SIZE %d BODY[]<0> {%d}" % (uid, len(raw), len(raw)), raw), b")"])
@@ -591,25 +588,11 @@ class FakeDraftsImap:
                     and rb"\Draft" in item["flags"] and rb"\Deleted" not in item["flags"]
                 ]
             return ("OK", [b" ".join(str(uid).encode("ascii") for uid in found)])
-        if command == "COPY":
-            uid, folder = int(args[0]), args[1]
-            if self.fail_copy or uid not in box:
-                return ("NO", [b"Copy failed"])
-            item = box[uid]
-            copied = self.store_new(folder, {"flags": set(item["flags"]), "raw": item["raw"]})
-            if self.copyuid:
-                validity = self.copy_validity or self.validity[folder]
-                self.codes.setdefault("COPYUID", []).append(validity + b" %d %d" % (uid, copied))
-            return ("OK", [None])
         if command == "STORE":
             if self.readonly:
                 return ("NO", [b"Read-only"])
             uid, mode, flags = int(args[0]), args[1], args[2]
-            if in_trash and (self.fail_trash_store or (self.fail_trash_seen and b"Seen" in flags)):
-                return ("NO", [b"Temporary failure"])
             changed = set(mail.imaplib.ParseFlags(b"FLAGS " + flags))
-            if in_trash and self.trash_keeps_draft:
-                changed.discard(rb"\Draft")
             if uid in box:
                 box[uid]["flags"] = box[uid]["flags"] | changed if mode.startswith("+") else box[uid]["flags"] - changed
             return ("OK", [None])
@@ -639,6 +622,25 @@ def draft_bytes(to="buyer@example.com", subject="Fixture", body="First text", se
     return message.as_bytes(policy=mail.DRAFT_WIRE_POLICY)
 
 
+def trash_backups(server):
+    return list(server.folders['"Trash"'].values())
+
+
+def assert_backup_of(case, server, *old):
+    """Each Trash message is a read, non-draft backup of one old draft, outside its thread."""
+    case.assertEqual(len(trash_backups(server)), len(old))
+    for item, raw in zip(trash_backups(server), old):
+        case.assertEqual(item["flags"], {rb"\Seen"})
+        backup, previous = parse(item["raw"]), parse(raw)
+        case.assertEqual(backup["Subject"], "Replaced draft: " + previous["Subject"])
+        case.assertRegex(backup["Message-ID"], r"^<mcp-replaced-[0-9a-f]{64}@example\.org>$")
+        case.assertEqual((backup["In-Reply-To"], backup["References"]), (None, None))
+        case.assertEqual([(k, v) for k, v in backup.items() if k not in ("Subject", "Message-ID")],
+                         [(k, v) for k, v in previous.items()
+                          if k not in ("Subject", "Message-ID", "In-Reply-To", "References")])
+        case.assertEqual(item["raw"].split(b"\r\n\r\n", 1)[1], raw.split(b"\r\n\r\n", 1)[1])
+
+
 class UpdateDraftTests(unittest.TestCase):
     REF = "example:drafts:10:42"
     ARGS = {"to": "buyer@example.com", "subject": "Fixture", "body": "Revised text\nSecond line"}
@@ -662,7 +664,7 @@ class UpdateDraftTests(unittest.TestCase):
         return mail.compose_draft(None, **self.ARGS)[1]
 
     def changes(self, server):
-        return [entry for entry in server.calls if entry[0] in ("COPY", "APPEND", "STORE", "EXPUNGE", "TRASH STORE")]
+        return [entry for entry in server.calls if entry[0] in ("APPEND", "STORE", "EXPUNGE")]
 
     def assert_untouched(self, server):
         self.assertEqual(list(self.drafts(server)), [42])
@@ -682,23 +684,20 @@ class UpdateDraftTests(unittest.TestCase):
         self.assertEqual((message["From"], message["To"], message["Message-ID"]),
                          ("contact@example.org", "buyer@example.com", updated["message_id"]))
         self.assertEqual(message.get_content().replace("\r\n", "\n").strip(), "Revised text\nSecond line")
-        self.assertEqual([item["raw"] for item in server.folders['"Trash"'].values()], [draft_bytes()])
-        self.assertEqual([item["flags"] for item in server.folders['"Trash"'].values()], [{rb"\Seen"}])
-        names = [entry[0] for entry in server.calls]
-        self.assertLess(names.index("COPY"), names.index("TRASH STORE"))
-        self.assertLess(names.index("TRASH FETCH"), names.index("APPEND"))
-        self.assertLess(names.index("APPEND"), names.index("STORE"))
-        self.assertEqual([entry for entry in server.calls if entry[0] == "TRASH STORE"], [
-            ("TRASH STORE", "100", "-FLAGS.SILENT", rb"(\Draft)"),
-            ("TRASH STORE", "100", "+FLAGS.SILENT", rb"(\Seen)"),
+        assert_backup_of(self, server, draft_bytes())
+        # The backup is saved first, in one APPEND; Trash is never selected.
+        self.assertEqual([entry for entry in server.calls if entry[0] == "APPEND"], [
+            ("APPEND", '"Trash"', r"(\Seen)"),
+            ("APPEND", '"Drafts"', r"(\Draft)"),
         ])
-        self.assertIn(("SELECT", '"Trash"', False), server.calls)
-        self.assertEqual([entry for entry in server.calls if entry[0] == "COPY"], [("COPY", "42", '"Trash"')])
+        self.assertFalse([entry for entry in server.calls if entry[0].startswith("TRASH ") or entry[0] == "COPY"])
+        self.assertNotIn('"Trash"', [entry[1] for entry in server.calls if entry[0] == "SELECT"])
+        names = [entry[0] for entry in server.calls]
+        self.assertLess(names.index("APPEND"), names.index("STORE"))
         self.assertEqual([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")], [
             ("STORE", "42", "+FLAGS.SILENT", rb"(\Deleted)"),
             ("EXPUNGE", "42"),
         ])
-        self.assertTrue(all(entry[1] == '"Drafts"' for entry in server.calls if entry[0] == "APPEND"))
 
         again = self.update(draft=updated["draft"])
         self.assertEqual(again["status"], "unchanged")
@@ -816,7 +815,9 @@ class UpdateDraftTests(unittest.TestCase):
         server.fail_expunge = False
         self.assertEqual(self.update()["draft"], "example:drafts:10:100")
         self.assertEqual(list(self.drafts(server)), [100])
-        self.assertEqual(len([entry for entry in server.calls if entry[0] == "APPEND"]), 1)
+        self.assertEqual(len([entry for entry in server.calls if entry[0] == "APPEND" and entry[1] == '"Drafts"']), 1)
+        # Each call kept a backup. They share a Message-ID, so a mail client shows them as one.
+        self.assertEqual(len({parse(item["raw"])["Message-ID"] for item in trash_backups(server)}), 1)
 
     def test_old_uid_still_present_after_expunge_clears_deleted_so_retry_works(self):
         server = self.server()
@@ -841,63 +842,64 @@ class UpdateDraftTests(unittest.TestCase):
         self.assertEqual(list(self.drafts(server)), [100])
         self.assertFalse([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")])
 
-    def test_trash_copy_is_an_unflagged_read_backup_so_clients_do_not_show_it_as_a_draft(self):
-        # Issue #3: Mailspring threads Trash copies into the conversation and lists
-        # every message with \Draft as a draft, so each revision left a stale one.
-        server = self.server(rb"\Draft", rb"$Custom")
-        first = self.update()
-        second = self.update(draft=first["draft"], body="Third text")
+    def test_trash_backup_is_a_read_non_draft_message_outside_the_reply_thread(self):
+        # Mailspring threads by Message-ID and References. A byte-for-byte copy in Trash stayed
+        # in the conversation: "One message in this thread is hidden", and the count went up.
+        offer = (b"From: Buyer <buyer@example.com>\r\nTo: contact@example.org\r\n"
+                 b"Subject: Offer\r\nMessage-ID: <offer@example.com>\r\n\r\n")
+        old = draft_bytes(subject="Re: Offer", parent="<offer@example.com>")
+        server = self.server(rb"\Draft", rb"$Custom", raw=old)
+        server.folders["INBOX"][2] = FakeDraftsImap.message(offer)
+        reply = {"reply_to": "example:10:2", "subject": "Re: Offer"}
+        first = self.update(**reply)
+        middle = self.drafts(server)[100]["raw"]
+        second = self.update(draft=first["draft"], body="Third text", **reply)
         self.assertEqual(second["status"], "updated")
+        self.assertNotIn("note", second)
         self.assertEqual(list(self.drafts(server)), [101])
-        trash = server.folders['"Trash"']
-        self.assertEqual(len(trash), 2)
-        self.assertEqual([item["flags"] for item in trash.values()], [{rb"\Seen", rb"$Custom"}, {rb"\Seen"}])
+        self.assertEqual(parse(self.drafts(server)[101]["raw"])["In-Reply-To"], "<offer@example.com>")
+        assert_backup_of(self, server, old, middle)
         drafts = [uid for folder in server.folders.values() for uid, item in folder.items()
                   if rb"\Draft" in item["flags"]]
         self.assertEqual(drafts, [101])
+        # No header of a backup names the conversation's messages.
+        for item in trash_backups(server):
+            head = item["raw"].split(b"\r\n\r\n", 1)[0]
+            self.assertNotIn(b"offer@example.com", head)
+            self.assertNotIn(parse(old)["Message-ID"].encode(), head)
 
-    def test_trash_copy_that_cannot_be_unflagged_still_revises_with_a_note(self):
-        # As in 1.7.0: the backup keeps its flags, and the agent is told why a client may show it.
-        for option, value in (("fail_trash_store", True), ("trash_keeps_draft", True), ("copy_validity", b"21"),
-                              ("copy_size", 1)):
+    def test_trash_backup_rewrites_only_the_threading_headers(self):
+        raw = (b"From: contact@example.org\r\nTo: buyer@example.com\r\n"
+               b"subject: =?utf-8?q?R=C3=A4kning_f=C3=B6r_december?=\r\n"
+               b"References: <a@example.com>\r\n <b@example.com>\r\nIn-Reply-To:\r\n\t<b@example.com>\r\n"
+               b"message-id: <old@example.org>\r\nX-Kept: yes\r\nContent-Type: text/plain\r\n\r\n"
+               b"Body\r\nReferences: <in-the-body@example.com>\r\n")
+        backup = mail.trash_backup(raw)
+        message = parse(backup)
+        self.assertEqual(message["Subject"], "Replaced draft: Räkning för december")
+        self.assertEqual((message["References"], message["In-Reply-To"], message["X-Kept"]), (None, None, "yes"))
+        self.assertEqual(len(message.get_all("Message-ID")), 1)
+        head, body = backup.split(b"\r\n\r\n", 1)
+        self.assertNotIn(b"example.com>", head)
+        self.assertTrue(head.isascii())
+        self.assertEqual(body, b"Body\r\nReferences: <in-the-body@example.com>\r\n")
+        self.assertEqual(mail.trash_backup(raw), backup)
+        self.assertNotEqual(parse(mail.trash_backup(raw + b"x"))["Message-ID"], message["Message-ID"])
+        # A draft without a subject or a blank line still gets a well-formed backup.
+        bare = parse(mail.trash_backup(b"From: contact@example.org\r\nIn-Reply-To: <a@example.com>"))
+        self.assertEqual((bare["Subject"], bare["From"], bare["In-Reply-To"]),
+                         ("Replaced draft:", "contact@example.org", None))
+
+    def test_missing_trash_or_failed_backup_refuses_before_any_change(self):
+        for option in ("trash", "fail_trash_append", "trash_appenduid"):
             with self.subTest(option=option):
                 server = self.server()
-                setattr(server, option, value)
-                updated = self.update()
-                self.assertEqual(updated["status"], "updated")
-                self.assertIn("could not be unmarked as a draft", updated["note"])
-                self.assertEqual(list(self.drafts(server)), [100])
-                self.assertEqual([item["raw"] for item in server.folders['"Trash"'].values()], [draft_bytes()])
-                if option in ("copy_validity", "copy_size"):  # Another message, or another Trash generation.
-                    self.assertFalse([entry for entry in server.calls if entry[0] == "TRASH STORE"])
-                    self.assertEqual([item["flags"] for item in server.folders['"Trash"'].values()], [{rb"\Draft"}])
-
-    def test_trash_copy_note_is_added_to_other_outcomes(self):
-        server = self.server()
-        server.fail_trash_store = True
-        server.after_append = lambda imap: imap.folders['"Drafts"'].pop(42)
-        saved = self.update()
-        self.assertEqual(saved["status"], "saved_previous_missing")
-        self.assertIn("Check Drafts and Sent.", saved["note"])
-        self.assertTrue(saved["note"].endswith(mail.TRASH_COPY_NOTE))
-
-    def test_seen_is_cosmetic_and_does_not_block_the_unflagging(self):
-        server = self.server()
-        server.fail_trash_seen = True
-        updated = self.update()
-        self.assertNotIn("note", updated)
-        self.assertEqual([item["flags"] for item in server.folders['"Trash"'].values()], [set()])
-
-    def test_missing_trash_or_failed_copy_refuses_before_any_change(self):
-        for option in ("trash", "fail_copy", "copyuid"):
-            with self.subTest(option=option):
-                server = self.server()
-                setattr(server, option, option == "fail_copy")
+                setattr(server, option, option == "fail_trash_append")
                 with self.assertRaises(mail.MailError):
                     self.update()
                 self.assert_untouched(server)
-                self.assertFalse([entry for entry in self.changes(server) if entry[0] != "COPY"])
-                if option != "copyuid":  # An unconfirmed copy may exist in Trash; Drafts is unchanged.
+                self.assertFalse([entry for entry in self.changes(server) if entry[:2] != ("APPEND", '"Trash"')])
+                if option != "trash_appenduid":  # An unconfirmed backup may exist in Trash; Drafts is unchanged.
                     self.assertFalse(server.folders['"Trash"'])
 
     def test_append_without_appenduid_is_not_trusted(self):
@@ -1455,7 +1457,7 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
         self.assertEqual(parse(raw).get_body(("plain",)).get_content().split(), ["Revised", "text", "Second", "line"])
         self.assertEqual(files_of(raw), files_of(old))
         self.assertEqual([item["filename"] for item in updated["attachments"]], ["offer.pdf", "Översikt.xlsx"])
-        self.assertEqual([item["raw"] for item in server.folders['"Trash"'].values()], [old])
+        assert_backup_of(self, server, old)
         self.assertEqual([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")], [
             ("STORE", "42", "+FLAGS.SILENT", rb"(\Deleted)"), ("EXPUNGE", "42")])
         self.assertEqual(self.update(draft=updated["draft"])["status"], "unchanged")
@@ -1516,12 +1518,14 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
                 self.update(keep_attachments=True, attachments=wire_items(("big.pdf", b"z" * 5)))
         self.assert_untouched(server)
 
-    def test_previous_draft_too_large_to_keep_is_refused_but_can_be_replaced(self):
+    def test_previous_draft_too_large_to_back_up_is_refused(self):
+        # Its Trash backup needs the whole draft, so even replacing its files does not help.
         old = self.ours(("offer.pdf", b"%PDF one" * 100))
         server = self.server(raw=old)
         with patch.object(mail, "DRAFT_BYTES_LIMIT", len(old) - 1):
-            with self.assertRaisesRegex(mail.MailError, "too large"):
-                self.update()
+            for args in ({}, {"attachments": wire_items(("small.pdf", b"%PDF"))}, {"attachments": [], "format": "plain"}):
+                with self.subTest(args=args), self.assertRaisesRegex(mail.MailError, "too large to keep a copy in Trash"):
+                    self.update(**args)
             self.assert_untouched(server)
             self.assertFalse(self.changes(server))
         self.assertEqual(self.update(attachments=wire_items(("small.pdf", b"%PDF"))) ["status"], "updated")
@@ -1557,7 +1561,7 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
             self.update(attachments=new)
         server.fail_expunge = False
         self.assertEqual(self.update(attachments=new)["status"], "updated")
-        self.assertEqual(len([entry for entry in server.calls if entry[0] == "APPEND"]), 1)
+        self.assertEqual(len([entry for entry in server.calls if entry[0] == "APPEND" and entry[1] == '"Drafts"']), 1)
 
         revision = self.ours(("offer-v2.pdf", b"%PDF two"), body="Revised text\nSecond line")
         message_id = parse(revision)["Message-ID"]
@@ -1866,11 +1870,11 @@ class UpdateLinksDraftTests(unittest.TestCase):
             self.update(format="links")
         self.assert_untouched(server)
 
-    def test_too_large_previous_draft_needs_a_format(self):
+    def test_too_large_previous_draft_is_refused_before_its_format_is_checked(self):
         old = self.links_draft(("offer.pdf", b"%PDF one" * 100))
         server = self.server(raw=old)
         with patch.object(mail, "DRAFT_BYTES_LIMIT", len(old) - 1):
-            with self.assertRaisesRegex(mail.MailError, "too large to check its formatting"):
+            with self.assertRaisesRegex(mail.MailError, "too large to keep a copy in Trash"):
                 self.update(attachments=[])
             self.assert_untouched(server)
-            self.assertEqual(self.update(attachments=[], format="plain")["status"], "updated")
+        self.assertEqual(self.update(attachments=[], format="plain")["status"], "updated")

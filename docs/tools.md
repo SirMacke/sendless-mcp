@@ -73,9 +73,9 @@ or from before the server renumbered a folder, is refused.
 ## `update_draft` results
 
 - `updated`: the revision is saved and the old version removed. A copy is in
-  Trash, marked read and without the Draft flag, so mail clients do not show
-  it as a draft (Mailspring still counts it in the thread's message count). If
-  the server would not unmark it, the result has a `note` saying so.
+  Trash as a separate, read message titled "Replaced draft: <subject>". It has
+  its own Message-ID and no In-Reply-To or References, so mail clients neither
+  show it as a draft nor file it under the conversation.
 - `unchanged`: the draft already had this content.
 - `saved_previous_kept`: the old draft changed during the call, so both
   versions stay.

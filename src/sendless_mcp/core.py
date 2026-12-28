@@ -87,7 +87,7 @@ REPLY_HEADERS = "DELIVERED-TO REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFER
 HEADERS = f"BODY.PEEK[HEADER.FIELDS (FROM TO CC {REPLY_HEADERS})]"
 SEARCH_HEADERS = f"BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC {REPLY_HEADERS})]"
 FOLDER_ROLES = {"sent": rb"\sent", "drafts": rb"\drafts"}
-# Trash is used only as update_draft's copy target, never as a reference scope.
+# Trash is used only as update_draft's backup target, never as a reference scope.
 SPECIAL_USE = {**FOLDER_ROLES, "trash": rb"\trash"}
 # Draft body formats. "links" adds an HTML alternative in which [Title](https://...) is a link.
 BODY_FORMATS = ("plain", "links")
@@ -206,8 +206,9 @@ def tool_specs():
              "fields; repeat the original reply_to and from_address so the thread and From stay the "
              "same. A different from_address can change From only between this mailbox's address "
              "and an alias that any draft may use. "
-             "The previous version is copied to Trash and removed only after the revision is saved, "
-             "and is kept if it changed meanwhile. Ask the owner to close the draft in their mail "
+             "The previous version is saved to Trash as a separate message titled \"Replaced draft: ...\", "
+             "outside the conversation. It is removed from Drafts only after the revision is saved, "
+             "and stays there if it changed meanwhile. Ask the owner to close the draft in their mail "
              "client first. This cannot send. "
              "Attachments: omit attachments to keep the previous draft's files; pass a list to replace "
              "them, [] to drop them, or a list with keep_attachments true to add to them. "
@@ -1187,45 +1188,55 @@ def response_code(imap, name):
     return values[-1].split() if values else []
 
 
-TRASH_COPY_NOTE = ("The copy of the previous version in Trash could not be unmarked as a draft, "
-                   "so some mail clients may still show it as a draft.")
+REPLACED_SUBJECT_PREFIX = "Replaced draft: "
+# Fields that put a message into a conversation. Subject is rewritten, not dropped.
+THREADING_FIELDS = {b"message-id", b"in-reply-to", b"references", b"subject"}
 
 
-def copy_draft_to_trash(imap, uid, trash, size):
-    r"""The only IMAP COPY path: keep the replaced draft in Trash before removing it.
+def trash_backup(raw):
+    r"""The replaced draft as a message of its own, for Trash.
 
-    COPY keeps the flags, so the copy would still be an unread \Draft with the
-    same In-Reply-To and References. Mail clients that thread across folders,
-    such as Mailspring, then show it as a second draft in the conversation and
-    in their Drafts list. The copy is unmarked as a draft and marked read,
-    using the UID the server reported, so it stays in Trash only as a backup.
-    Returns whether that worked. If not, the backup still exists and the
-    revision goes ahead, as before this step existed.
+    A byte-for-byte copy keeps the reply's Message-ID, In-Reply-To and
+    References, and clients that thread across folders file it under the
+    conversation: Mailspring shows "One message in this thread is hidden" and
+    counts it in the thread list. Mailspring threads only by Message-ID and
+    References, Gmail also by subject. So the backup gets its own Message-ID,
+    no In-Reply-To or References, and a subject starting "Replaced draft: ".
+    The other headers and the body are kept byte for byte.
     """
-    response_code(imap, "COPYUID")  # Discard any stale response code.
-    result(imap.uid("COPY", uid, trash))
-    code = response_code(imap, "COPYUID")
-    if len(code) != 3 or code[1] != uid.encode("ascii") or not all(value.isdigit() for value in (code[0], code[2])):
+    end, body = split_headers(raw, 0, len(raw))
+    fields = []
+    for line in re.split(rb"(?<=\n)", raw[:end]):
+        if line[:1] in (b" ", b"\t") and fields:
+            fields[-1] += line  # A folded continuation of the field above.
+        elif line:
+            fields.append(line)
+    subject = BytesParser(policy=policy.default).parsebytes(raw[:end] + b"\r\n", headersonly=True).get("Subject", "")
+    domain = MAILBOX.address.rsplit("@", 1)[1]
+    # Derived from the old draft, so a retried call's second backup is the same message to a client.
+    message_id = f"<{ID_PREFIX}-replaced-{hashlib.sha256(raw).hexdigest()}@{domain}>"
+    kept = b"".join(field for field in fields
+                    if field.split(b":", 1)[0].strip().lower() not in THREADING_FIELDS)
+    if kept and not kept.endswith(b"\n"):
+        kept += b"\r\n"
+    head = (f"Message-ID: {message_id}\r\n".encode("ascii")
+            + policy.SMTP.fold("Subject", (REPLACED_SUBJECT_PREFIX + " ".join(str(subject).split())).rstrip())
+            .encode("ascii"))
+    return head + kept + b"\r\n" + raw[body:]
+
+
+def save_trash_backup(imap, trash, raw):
+    r"""The only write to Trash: keep the replaced draft there before removing it.
+
+    APPENDed with \Seen and without \Draft, so mail clients neither list it as
+    a draft nor count it as unread. Nothing is changed in Drafts until the
+    server confirms it with APPENDUID.
+    """
+    response_code(imap, "APPENDUID")  # Discard any stale response code.
+    result(imap.append(trash, r"(\Seen)", None, trash_backup(raw)))
+    code = response_code(imap, "APPENDUID")
+    if len(code) != 2 or not all(value.isdigit() for value in code):
         raise MailError("The IMAP server did not confirm the Trash copy.")
-    copied = code[2].decode("ascii")
-    try:
-        # Only a UID from the Trash generation the server just reported, and only that one message.
-        if select_folder(imap, trash, readonly=False) != code[0].decode("ascii"):
-            return False
-        state = draft_state(imap, copied)
-        if state is None or state[1] != size:
-            return False
-        result(imap.uid("STORE", copied, "-FLAGS.SILENT", rb"(\Draft)"))
-        state = draft_state(imap, copied)
-        if state is None or rb"\draft" in state[0]:
-            return False
-    except Exception:
-        return False
-    try:
-        imap.uid("STORE", copied, "+FLAGS.SILENT", rb"(\Seen)")  # Cosmetic: the copy no longer counts as unread.
-    except Exception:
-        pass
-    return True
 
 
 def clear_deleted(imap, uid):
@@ -1300,14 +1311,11 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
     old_parent = MESSAGE_ID.findall(str(previous.get("In-Reply-To", "")))
     if old_parent != MESSAGE_ID.findall(str(mail.get("In-Reply-To", ""))):
         raise MailError("A revision must reply to the same message. Pass the original reply_to.")
-    previous_raw = None
-    if previous.get_content_maintype() == "multipart" and (keep_attachments or format is None):
-        previous_raw = fetch_whole_draft(imap, uid)
-        if previous_raw is None:
-            if keep_attachments:
-                raise MailError("The previous draft is too large to carry its attachments over. "
-                                "Pass attachments to replace them.")
-            raise MailError('The previous draft is too large to check its formatting. Pass format "links" or "plain".')
+    # The whole draft: its Trash backup, and the files and formatting a revision may keep.
+    previous_raw = fetch_whole_draft(imap, uid)
+    if previous_raw is None:
+        raise MailError("The previous draft is too large to keep a copy in Trash, so it cannot be revised. "
+                        "Edit it in your mail client instead.")
     if format is None and has_html_body(previous, previous_raw):
         # Without this, a plain revision would silently drop the draft's links and formatting.
         raise MailError("The draft being revised has formatted (HTML) text. Pass format \"links\" to "
@@ -1333,7 +1341,8 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
             raise MailError("Another draft already uses this revision's Message-ID with different content. "
                             "Read Drafts again and revise that draft instead.")
         reuse.append(other)
-    unmarked = copy_draft_to_trash(imap, uid, trash, before[1])
+    save_trash_backup(imap, trash, previous_raw)
+    del previous_raw
     if not reuse:
         response_code(imap, "APPENDUID")  # Discard any stale response code.
         result(imap.append(drafts, r"(\Draft)", None, wire))
@@ -1360,8 +1369,6 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
                          "for example because a mail client saved or sent it. Check Drafts and Sent."}
     else:
         entry = {**entry, "status": "updated", "replaced": draft}
-    if not unmarked:
-        entry["note"] = " ".join(filter(None, (entry.get("note"), TRASH_COPY_NOTE)))
     return entry
 
 

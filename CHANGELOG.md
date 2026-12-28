@@ -3,6 +3,41 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 1.8.1 - 2026-12-28
+
+### Fixed
+
+- `update_draft`'s Trash backup no longer joins the conversation. A
+  byte-for-byte `UID COPY` kept the reply's Message-ID, In-Reply-To and
+  References, and Mailspring threads by those headers across folders. Every
+  revised reply therefore showed "One message in this thread is hidden because
+  it was moved to trash or spam", the old text under "Show all messages", and
+  one more message in the thread list's count. The broker now reads the whole
+  old draft and `APPEND`s it to Trash with `\Seen`, without `\Draft`, under its
+  own Message-ID (derived from the old draft, so a retry's second backup is
+  the same message to a client), without In-Reply-To or References, and with
+  the subject "Replaced draft: <subject>". Gmail also threads by subject. The
+  other headers and the body are kept byte for byte. Replayed against the
+  Mailspring sync engine's fake IMAP server
+  ([tests/mailspring](tests/mailspring/README.md)): one sync pass after the
+  revision is picked up, the conversation holds only the original messages and
+  the new draft.
+- Deleting a stale copy of the old draft that an open Mailspring composer
+  saved back no longer deletes the Trash backup, which is now a separate
+  message.
+
+### Changed
+
+- `update_draft` never uses `COPY` or selects Trash, and the 1.7.1 `note`
+  about a Trash copy that could not be unmarked as a draft is gone. If the
+  backup cannot be saved, the call fails before Drafts is changed, as before.
+- A draft larger than 30 MiB (the size the broker reads back) can no longer
+  be revised, even when its files are replaced or a format is given, because
+  its backup needs the whole message.
+- Mailspring may show the old draft for one more sync pass (about two
+  minutes): its local copy now has no copy left on the server, and Mailspring
+  removes such messages on the next pass instead of moving them to Trash.
+
 ## 1.8.0 - 2026-12-18
 
 ### Added

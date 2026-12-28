@@ -13,6 +13,11 @@ the example units unchanged and calls `list_inbox` through the client and the
 sandboxed broker, over TLS to a local fake IMAP server. The script changes
 system state, so run it only on a disposable machine.
 
+[tests/mailspring](../tests/mailspring/README.md) replays `save_draft` and
+`update_draft` against the Mailspring sync engine's fake IMAP server and shows
+what Mailspring would list in the conversation. It needs a built engine, so
+CI does not run it.
+
 ## Architecture
 
 ```

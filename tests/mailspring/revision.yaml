@@ -1,0 +1,29 @@
+name: sendless-revision
+description: "save_draft as a reply, then update_draft twice, with sync passes between"
+servers:
+  - {fake: dovecot}
+mailboxes:
+  INBOX: {messages: {count: 1, subject: "Quote request", message_id: "<buyer@buyer.test>", sender: [Buyer Person, buyer@buyer.test]}}
+  Trash: {messages: 1}
+steps:
+  - wait: quiescent
+  - server.sendless: {op: save, body: "OLD PRICES 100"}
+  - wait: quiescent
+  - sync: pass
+  - snapshot: saved
+  - server.sendless: {op: update, body: "NEW PRICES 90"}
+  - wait: {seconds: 2}
+  - sync: pass
+  - snapshot: revision1_pass1
+  - wait: {seconds: 2}
+  - sync: pass
+  - snapshot: revision1_pass2
+  - server.sendless: {op: update, body: "FINAL PRICES 80"}
+  - wait: {seconds: 2}
+  - sync: pass
+  - snapshot: revision2_pass1
+  - wait: {seconds: 2}
+  - sync: pass
+  - snapshot: revision2_pass2
+expect:
+  running: true
