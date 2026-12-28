@@ -58,17 +58,19 @@ disposable thread. It needs Python 3.11 or later and runs on Windows too.
 
 - `run` APPENDs a self-addressed test message to the Inbox (nothing is sent), saves a
   reply draft and revises it twice. It first checks that the server has UIDPLUS and that
-  the Inbox and the special-use Drafts and Trash exist and can be opened, and stops
-  before writing anything otherwise. Before each write it records, in the `--state` file,
+  the Inbox and the special-use Drafts and Trash exist and open read-write, as `cleanup`
+  opens them (then leaves them with UNSELECT, or EXAMINE, never CLOSE or EXPUNGE), and
+  stops before writing anything otherwise. Before each write it records, in the `--state` file,
   the Message-ID that write creates: the test message, every draft version and every
   "Replaced draft:" backup. The state file also records the IMAP account.
 - `inspect` opens Mailspring's `edgehill.db` read-only (`mode=ro`) and passes only if the
   test conversation holds exactly two messages, the test message and the newest draft
   (marked as a draft, with the newest text), none of them hidden in Trash or Spam, and
-  both backups are synced outside it. The first `inspect` that finds the test message
-  records the database path and the Mailspring account id in the state file; later runs
-  of `inspect` must use the same `--db` and find the same account. `inspect
-  --after-cleanup` needs that record (so an unrelated or empty database cannot pass) and
+  both backups are synced outside it. The first `inspect` that passes records the
+  database path and the Mailspring account id in the state file; a failing one records
+  nothing. Later runs of `inspect` must use the same `--db` and find the same account.
+  `inspect --after-cleanup` needs that record (so an unrelated or empty database cannot
+  pass, and it refuses if no `inspect` passed) and
   passes only when none of the recorded messages is left in that account. Both print NOT
   YET OR FAIL and exit 1 otherwise; Mailspring may need one or two sync passes (about 2
   minutes each).

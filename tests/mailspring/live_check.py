@@ -1,16 +1,18 @@
 """Live check of update_draft in Mailspring, on one disposable self-addressed thread.
 
-    run      APPENDs a test message to the Inbox (nothing is sent), saves a reply draft to it
-             with save_draft and revises it twice with update_draft, from this checkout.
+    run      checks that the server has UIDPLUS and that the Inbox, Drafts and Trash open
+             read-write, as cleanup opens them (without expunging). It then APPENDs a test
+             message to the Inbox (nothing is sent), saves a reply draft to it with
+             save_draft and revises it twice with update_draft, from this checkout.
              Before each write it records the Message-ID that write will create (the test
              message, each draft version and each "Replaced draft:" backup) in the --state
              file, so cleanup finds everything even if run stops partway.
     inspect  reads Mailspring's local database read-only and checks the test conversation:
              exactly the test message and the newest draft, with both backups outside it.
-             The first inspect that finds the test message records the database path and
-             the Mailspring account in the --state file; later inspects must use the same.
-             With --after-cleanup it checks instead that none of the recorded messages is
-             left in that account of that database.
+             The first inspect that passes records the database path and the Mailspring
+             account in the --state file; later inspects must use the same. With
+             --after-cleanup it checks instead that none of the recorded messages is left
+             in that account of that database, and refuses if no inspect has passed.
     cleanup  deletes, by UID, only messages whose Message-ID is exactly one recorded in the
              state file, in the Inbox and the server's special-use Drafts and Trash, on the
              account recorded there. It works after a failed run too, and a folder it
@@ -127,8 +129,14 @@ def preflight(imap):
         names = ["INBOX", core.special_folder(imap, "drafts"), core.special_folder(imap, "trash")]
         if len(set(names)) != 3:
             fail("The Inbox, Drafts and Trash are not three different folders.")
+        # Read-write, as cleanup opens them: a folder that is only readable fails here, not in cleanup.
         for name in names:
-            core.select_folder(imap, name)
+            core.select_folder(imap, name, readonly=False)
+        # Leave the last one without CLOSE, which would expunge every \Deleted message in it.
+        if b"UNSELECT" in capabilities:
+            ok(imap.unselect())
+        else:
+            core.select_folder(imap, "INBOX")  # EXAMINE also leaves it without expunging.
     except (core.MailError, imaplib.IMAP4.error) as error:
         fail(f"Preflight failed, nothing was written: {error}")
 
@@ -214,14 +222,14 @@ def inspect(args):
     if not db_path.is_file():
         fail(f"{db_path} does not exist.")
     db = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=30)
-    bound = state.get("inspected")
+    bound = state.get("passed_inspect")
     if bound and os.path.normcase(bound["db"]) != os.path.normcase(str(db_path)):
         fail(f"The state file was first inspected with {bound['db']}, not {db_path}. Pass that --db.")
     if args.after_cleanup:
         # Without this, an unrelated or empty database would pass: nothing recorded is in it.
         if not bound:
-            fail("Run inspect without --after-cleanup first, while the test message is in Mailspring, "
-                 "so the database and account are recorded.")
+            fail("No inspect has passed for this state file. Run inspect without --after-cleanup first, "
+                 "before cleanup, until it passes, so the database and account are recorded.")
         if not db.execute("SELECT COUNT(*) FROM Folder WHERE accountId = ?", (bound["account"],)).fetchone()[0]:
             fail(f"Mailspring account {bound['account']} recorded by the first inspect is not in {db_path}.")
         accounts = {bound["account"]}
@@ -239,11 +247,8 @@ def inspect(args):
             fail("The test message is in more than one Mailspring account; inspect cannot tell them apart.")
         account = next(iter(accounts))
         if bound and bound["account"] != account:
-            fail(f"The test message is in Mailspring account {account}, but the first inspect found "
+            fail(f"The test message is in Mailspring account {account}, but the passing inspect found "
                  f"{bound['account']}.")
-        if not bound:
-            state["inspected"] = {"db": str(db_path), "account": account}
-            save(args.state, state)
     marks = ",".join("?" * len(accounts))
     folders = {}
     for folder_id, data in db.execute("SELECT id, data FROM Folder"):
@@ -319,6 +324,9 @@ def inspect(args):
         print("NOT YET OR FAIL: " + "; ".join(problems) + ". Wait another sync pass (about 2 minutes) "
               "and inspect again.")
         raise SystemExit(1)
+    if not bound:  # Only a passing inspect binds the state file to this database and account.
+        state["passed_inspect"] = {"db": str(db_path), "account": account}
+        save(args.state, state)
     print("PASS: the conversation holds exactly the test message and the newest draft, "
           "and both backups are outside it.")
 
