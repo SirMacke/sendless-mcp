@@ -7,11 +7,14 @@
              file, so cleanup finds everything even if run stops partway.
     inspect  reads Mailspring's local database read-only and checks the test conversation:
              exactly the test message and the newest draft, with both backups outside it.
+             The first inspect that finds the test message records the database path and
+             the Mailspring account in the --state file; later inspects must use the same.
              With --after-cleanup it checks instead that none of the recorded messages is
-             left in Mailspring.
+             left in that account of that database.
     cleanup  deletes, by UID, only messages whose Message-ID is exactly one recorded in the
              state file, in the Inbox and the server's special-use Drafts and Trash, on the
-             account recorded there. It works after a failed run too.
+             account recorded there. It works after a failed run too, and a folder it
+             cannot open does not stop it from cleaning the others.
 
 The IMAP password comes only from the SENDLESS_CHECK_PASSWORD environment variable and is
 never printed. The state file holds no secrets.
@@ -89,7 +92,7 @@ def connect(account, insecure_plain=False):
 def ok(response):
     status, values = response
     if status != "OK":
-        raise SystemExit(f"IMAP command failed: {values!r}")
+        raise core.MailError(f"IMAP command failed: {values!r}")
     return values
 
 
@@ -115,6 +118,21 @@ def record(path, state, kind, message_id):
         save(path, state)
 
 
+def preflight(imap):
+    """Fail before anything is written if cleanup could not reach every folder run writes to."""
+    capabilities = b" ".join(v for v in ok(imap.capability()) if isinstance(v, bytes)).upper().split()
+    if b"UIDPLUS" not in capabilities:
+        fail("The server has no UIDPLUS, so update_draft cannot run and cleanup cannot remove single messages.")
+    try:
+        names = ["INBOX", core.special_folder(imap, "drafts"), core.special_folder(imap, "trash")]
+        if len(set(names)) != 3:
+            fail("The Inbox, Drafts and Trash are not three different folders.")
+        for name in names:
+            core.select_folder(imap, name)
+    except (core.MailError, imaplib.IMAP4.error) as error:
+        fail(f"Preflight failed, nothing was written: {error}")
+
+
 def use_mailbox(account):
     core.MAILBOX = Mailbox(key=KEY, address=account["address"], imap_host=account["host"],
                            imap_port=account["port"])
@@ -136,9 +154,10 @@ def run(args):
             "Disposable message for a sendless-mcp update_draft check. Nothing was sent.\r\n").encode()
     state = {"account": account, "marker": marker, "root": root_id, "drafts": [], "backups": [],
              "newest_body": BODIES[-1], "complete": False}
-    save(args.state, state)  # Before the first write.
     use_mailbox(account)
     with session() as imap:
+        preflight(imap)
+        save(args.state, state)  # Before the first write.
         ok(imap.append("INBOX", r"(\Seen)", None, root))
         validity = core.select_folder(imap, "INBOX")
         found = ok(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{root_id}"'))
@@ -195,17 +214,36 @@ def inspect(args):
     if not db_path.is_file():
         fail(f"{db_path} does not exist.")
     db = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=30)
-    # The engine does not fill its Account table, so the account is the one that holds the test
-    # message, whose Message-ID is random and whose To is the recorded address.
-    address = state["account"]["address"].lower()
-    root_ids = (unbracket(state["root"]), f"<{unbracket(state['root'])}>")
-    accounts = {account for account, data in db.execute(
-        "SELECT accountId, data FROM Message WHERE headerMessageId IN (?, ?)", root_ids)
-        if address in {str(c.get("email", "")).lower() for c in json.loads(data).get("to") or []}}
-    if not accounts and not args.after_cleanup:
-        fail("Mailspring has not synced the test message yet. Wait for a sync pass and retry.", 1)
-    if len(accounts) > 1:
-        fail("The test message is in more than one Mailspring account; inspect cannot tell them apart.")
+    bound = state.get("inspected")
+    if bound and os.path.normcase(bound["db"]) != os.path.normcase(str(db_path)):
+        fail(f"The state file was first inspected with {bound['db']}, not {db_path}. Pass that --db.")
+    if args.after_cleanup:
+        # Without this, an unrelated or empty database would pass: nothing recorded is in it.
+        if not bound:
+            fail("Run inspect without --after-cleanup first, while the test message is in Mailspring, "
+                 "so the database and account are recorded.")
+        if not db.execute("SELECT COUNT(*) FROM Folder WHERE accountId = ?", (bound["account"],)).fetchone()[0]:
+            fail(f"Mailspring account {bound['account']} recorded by the first inspect is not in {db_path}.")
+        accounts = {bound["account"]}
+    else:
+        # The engine does not fill its Account table, so the account is the one that holds the test
+        # message, whose Message-ID is random and whose To is the recorded address.
+        address = state["account"]["address"].lower()
+        root_ids = (unbracket(state["root"]), f"<{unbracket(state['root'])}>")
+        accounts = {account for account, data in db.execute(
+            "SELECT accountId, data FROM Message WHERE headerMessageId IN (?, ?)", root_ids)
+            if address in {str(c.get("email", "")).lower() for c in json.loads(data).get("to") or []}}
+        if not accounts:
+            fail("Mailspring has not synced the test message yet. Wait for a sync pass and retry.", 1)
+        if len(accounts) > 1:
+            fail("The test message is in more than one Mailspring account; inspect cannot tell them apart.")
+        account = next(iter(accounts))
+        if bound and bound["account"] != account:
+            fail(f"The test message is in Mailspring account {account}, but the first inspect found "
+                 f"{bound['account']}.")
+        if not bound:
+            state["inspected"] = {"db": str(db_path), "account": account}
+            save(args.state, state)
     marks = ",".join("?" * len(accounts))
     folders = {}
     for folder_id, data in db.execute("SELECT id, data FROM Folder"):
@@ -219,12 +257,9 @@ def inspect(args):
         return [folder.get("role") or folder.get("path") or "?"] if folder else []
 
     def rows(sql, params=()):
-        # After cleanup the test message may be gone, so its account is unknown: the recorded
-        # Message-IDs are random or content hashes, so they are looked up in every account.
-        scope = f"accountId IN ({marks}) AND " if accounts else ""
         return db.execute(
-            f"SELECT id, headerMessageId, draft, subject, threadId, data FROM Message WHERE {scope}{sql}",
-            (*accounts, *params)).fetchall()
+            f"SELECT id, headerMessageId, draft, subject, threadId, data FROM Message "
+            f"WHERE accountId IN ({marks}) AND {sql}", (*accounts, *params)).fetchall()
 
     def show(label, row):
         print(f"{label:13} draft={row[2]}  folders={where(json.loads(row[5]))}  <{unbracket(row[1])}>  {row[3]}")
@@ -302,25 +337,35 @@ def cleanup(args):
         fail(f"The state file belongs to the login {account['user']!r}, not {args.user!r}.")
     known = recorded(state)
     use_mailbox(account)
+    failed = []
     with connect(account, args.insecure_plain)() as imap:
         capabilities = b" ".join(v for v in ok(imap.capability()) if isinstance(v, bytes)).upper().split()
         if b"UIDPLUS" not in capabilities:
             fail("The server has no UIDPLUS, so single messages cannot be removed safely.")
-        targets = ["INBOX", core.special_folder(imap, "drafts"), core.special_folder(imap, "trash")]
-        for folder in targets:
-            ok(imap.select(folder))
-            ours = []
-            for message_id in known:
-                found = ok(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"'))
-                for uid in (found[0].split() if found and found[0] else []):
-                    if header_message_id(imap, uid) == [message_id]:
-                        ours.append(uid)
-                    else:
-                        print(f"{folder}: left UID {uid.decode()} alone (its Message-ID is not exactly a recorded one).")
-            for uid in dict.fromkeys(ours):
-                ok(imap.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)"))
-                ok(imap.uid("EXPUNGE", uid))  # UID EXPUNGE (RFC 4315): only this message.
-            print(f"{folder}: deleted {len(set(ours))} test message(s).")
+        # Each folder on its own: a missing special-use folder must not strand the others' messages.
+        for scope in ("inbox", "drafts", "trash"):
+            folder = scope
+            try:
+                folder = "INBOX" if scope == "inbox" else core.special_folder(imap, scope)
+                ok(imap.select(folder))
+                ours = []
+                for message_id in known:
+                    found = ok(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"'))
+                    for uid in (found[0].split() if found and found[0] else []):
+                        if header_message_id(imap, uid) == [message_id]:
+                            ours.append(uid)
+                        else:
+                            print(f"{folder}: left UID {uid.decode()} alone "
+                                  "(its Message-ID is not exactly a recorded one).")
+                for uid in dict.fromkeys(ours):
+                    ok(imap.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)"))
+                    ok(imap.uid("EXPUNGE", uid))  # UID EXPUNGE (RFC 4315): only this message.
+                print(f"{folder}: deleted {len(set(ours))} test message(s).")
+            except (core.MailError, imaplib.IMAP4.error) as error:
+                failed.append(folder)
+                print(f"{folder}: not cleaned: {error}", file=sys.stderr)
+    if failed:
+        fail(f"Cleanup incomplete: {', '.join(failed)} could not be cleaned. Fix that and run cleanup again.", 1)
     print("Cleanup done. Mailspring drops them on its next sync pass.")
 
 
@@ -336,7 +381,10 @@ def main():
     parser.add_argument("--after-cleanup", action="store_true", help="inspect: check that cleanup is done")
     parser.add_argument("--insecure-plain", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    {"run": run, "inspect": inspect, "cleanup": cleanup}[args.command](args)
+    try:
+        {"run": run, "inspect": inspect, "cleanup": cleanup}[args.command](args)
+    except (core.MailError, imaplib.IMAP4.error) as error:
+        fail(f"{error} Run cleanup for this --state." if args.command == "run" else str(error), 1)
 
 
 if __name__ == "__main__":

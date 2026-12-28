@@ -57,23 +57,35 @@ With 1.8.1 each backup is a separate "Replaced draft: Re: Quote request" thread 
 disposable thread. It needs Python 3.11 or later and runs on Windows too.
 
 - `run` APPENDs a self-addressed test message to the Inbox (nothing is sent), saves a
-  reply draft and revises it twice. Before each write it records, in the `--state` file,
+  reply draft and revises it twice. It first checks that the server has UIDPLUS and that
+  the Inbox and the special-use Drafts and Trash exist and can be opened, and stops
+  before writing anything otherwise. Before each write it records, in the `--state` file,
   the Message-ID that write creates: the test message, every draft version and every
   "Replaced draft:" backup. The state file also records the IMAP account.
 - `inspect` opens Mailspring's `edgehill.db` read-only (`mode=ro`) and passes only if the
   test conversation holds exactly two messages, the test message and the newest draft
   (marked as a draft, with the newest text), none of them hidden in Trash or Spam, and
-  both backups are synced outside it. `inspect --after-cleanup` passes only when none of
-  the recorded messages is left in Mailspring. Both print NOT YET OR FAIL and exit 1
-  otherwise; Mailspring may need one or two sync passes (about 2 minutes each).
+  both backups are synced outside it. The first `inspect` that finds the test message
+  records the database path and the Mailspring account id in the state file; later runs
+  of `inspect` must use the same `--db` and find the same account. `inspect
+  --after-cleanup` needs that record (so an unrelated or empty database cannot pass) and
+  passes only when none of the recorded messages is left in that account. Both print NOT
+  YET OR FAIL and exit 1 otherwise; Mailspring may need one or two sync passes (about 2
+  minutes each).
 - `cleanup` uses the account in the state file and deletes, by UID with `UID EXPUNGE`,
   only messages whose Message-ID is exactly one recorded there, in the Inbox and the
   server's special-use Drafts and Trash. It works after a failed `run`, and running it
-  twice is harmless.
+  twice is harmless. Each folder is cleaned on its own: one it cannot find or open is
+  reported, the others are still cleaned, and it exits 1.
 
 The IMAP password is read only from `SENDLESS_CHECK_PASSWORD` and never printed.
 
 All four steps were run on 2026-12-28 against the engine harness's fake Dovecot server
 with Python 3.14 (`inspect` passed after one sync pass, `inspect --after-cleanup` after
 two), and `inspect` was checked against hand-built databases that must fail: a backup in
-the conversation, the old draft still listed, an old body, a missing backup.
+the conversation, the old draft still listed, an old body, a missing backup. The later
+changes (the preflight in `run`, per-folder `cleanup`, and the recorded database and
+account) were checked only against a scripted fake IMAP connection and hand-built
+databases: `run` without Trash stops before writing, `cleanup` without Trash still
+cleans the Inbox and Drafts and exits 1, and `--after-cleanup` fails without a first
+`inspect`, on another database, and on a database without the recorded account.
