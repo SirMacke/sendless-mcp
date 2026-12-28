@@ -371,7 +371,7 @@ class MailBoundaryTests(unittest.TestCase):
                 self.imap.select.assert_called_once_with("INBOX", readonly=False)
                 self.assertEqual(self.imap.uid.call_args_list, [
                     call("FETCH", "42", "(UID FLAGS)"),
-                    call("STORE", "42", f"{mode}FLAGS.SILENT", rb"(\Seen)"),
+                    call("STORE", "42", f"{mode}FLAGS.SILENT", r"(\Seen)"),
                     call("FETCH", "42", "(UID FLAGS)"),
                 ])
 
@@ -391,11 +391,11 @@ class MailBoundaryTests(unittest.TestCase):
         self.assertEqual(self.imap.select.call_args_list, [call('"Sent"', readonly=False)] * 2)
         self.assertEqual(self.imap.uid.call_args_list, [
             call("FETCH", "42", "(UID FLAGS)"),
-            call("STORE", "42", "+FLAGS.SILENT", b"($Junk)"),
-            call("STORE", "42", "-FLAGS.SILENT", b"($notjunk)"),
+            call("STORE", "42", "+FLAGS.SILENT", "($Junk)"),
+            call("STORE", "42", "-FLAGS.SILENT", "($notjunk)"),
             call("FETCH", "42", "(UID FLAGS)"),
             call("FETCH", "42", "(UID FLAGS)"),
-            call("STORE", "42", "-FLAGS.SILENT", b"($Junk)"),
+            call("STORE", "42", "-FLAGS.SILENT", "($Junk)"),
             call("FETCH", "42", "(UID FLAGS)"),
         ])
         self.imap.expunge.assert_not_called()
@@ -484,6 +484,36 @@ def serve_bytes(chunks, connect, pause=0.0):
     client.settimeout(5)
     with client, client.makefile("rb") as stream:
         return stream.readline()
+
+
+class ImaplibArgumentTests(unittest.TestCase):
+    """STORE arguments pass the installed imaplib's own handling; 3.14 wraps flags with str methods."""
+
+    class Recorder(mail.imaplib.IMAP4):
+        def __init__(self):
+            self.state, self.sent = "SELECTED", []
+
+        def _simple_command(self, name, *args):
+            self.sent.append((name, *args))
+            return ("OK", [None])
+
+        def _untagged_response(self, typ, dat, name):
+            return typ, dat
+
+    def test_store_flags_are_accepted_by_imaplib(self):
+        imap = self.Recorder()
+        mail.store_flag(imap, "42", rb"\Seen", True, {rb"\seen"})
+        mail.store_flag(imap, "42", b"$Junk", False, {rb"\*"})
+        state = (frozenset({rb"\draft"}), 10)
+        with patch.object(mail, "draft_state", return_value=state):
+            self.assertEqual(mail.remove_replaced_draft(imap, "42", state), "removed")
+        mail.clear_deleted(imap, "42")
+        self.assertEqual([tuple(map(str, args[2:])) for args in imap.sent if args[:2] == ("UID", "STORE")], [
+            ("42", "+FLAGS.SILENT", r"(\Seen)"),
+            ("42", "-FLAGS.SILENT", "($Junk)"),
+            ("42", "+FLAGS.SILENT", r"(\Deleted)"),
+            ("42", "-FLAGS.SILENT", r"(\Deleted)"),
+        ])
 
 
 class FakeDraftsImap:
@@ -616,7 +646,7 @@ class FakeDraftsImap:
             if self.readonly:
                 return ("NO", [b"Read-only"])
             uid, mode, flags = int(args[0]), args[1], args[2]
-            changed = set(mail.imaplib.ParseFlags(b"FLAGS " + flags))
+            changed = set(mail.imaplib.ParseFlags(b"FLAGS " + flags.encode("ascii")))
             if uid in box:
                 box[uid]["flags"] = box[uid]["flags"] | changed if mode.startswith("+") else box[uid]["flags"] - changed
             return ("OK", [None])
@@ -726,7 +756,7 @@ class UpdateDraftTests(unittest.TestCase):
         names = [entry[0] for entry in server.calls]
         self.assertLess(names.index("APPEND"), names.index("STORE"))
         self.assertEqual([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")], [
-            ("STORE", "42", "+FLAGS.SILENT", rb"(\Deleted)"),
+            ("STORE", "42", "+FLAGS.SILENT", r"(\Deleted)"),
             ("EXPUNGE", "42"),
         ])
 
@@ -858,7 +888,7 @@ class UpdateDraftTests(unittest.TestCase):
             self.update()
         self.assertEqual(sorted(self.drafts(server)), [42, 100])
         self.assertEqual(self.drafts(server)[42]["flags"], {rb"\Draft"})
-        self.assertEqual(server.calls[-1], ("STORE", "42", "-FLAGS.SILENT", rb"(\Deleted)"))
+        self.assertEqual(server.calls[-1], ("STORE", "42", "-FLAGS.SILENT", r"(\Deleted)"))
 
         server.expunge_keeps = False
         self.assertEqual(self.update()["status"], "updated")
@@ -1589,7 +1619,7 @@ class UpdateDraftAttachmentTests(unittest.TestCase):
         self.assertEqual([item["filename"] for item in updated["attachments"]], ["offer.pdf", "Översikt.xlsx"])
         assert_backup_of(self, server, old)
         self.assertEqual([entry for entry in server.calls if entry[0] in ("STORE", "EXPUNGE")], [
-            ("STORE", "42", "+FLAGS.SILENT", rb"(\Deleted)"), ("EXPUNGE", "42")])
+            ("STORE", "42", "+FLAGS.SILENT", r"(\Deleted)"), ("EXPUNGE", "42")])
         self.assertEqual(self.update(draft=updated["draft"])["status"], "unchanged")
 
     def test_keeps_the_files_a_mail_client_shows_on_its_own_drafts(self):

@@ -679,7 +679,8 @@ def store_flag(imap, uid, flag, enabled, writable):
     if flag.lower() not in writable and not (flag.startswith(b"$") and rb"\*" in writable):
         raise MailError("The IMAP server does not allow this flag to be changed in the selected folder.")
     mode = "+FLAGS.SILENT" if enabled else "-FLAGS.SILENT"
-    result(imap.uid("STORE", uid, mode, b"(" + flag + b")"))
+    # A str: imaplib 3.14 wraps STORE flags with str operations.
+    result(imap.uid("STORE", uid, mode, "(" + flag.decode("ascii") + ")"))
 
 
 def set_message_flag(imap, message, flag, enabled, *, conflicting=None):
@@ -1301,7 +1302,7 @@ def save_trash_backup(imap, trash, raw, date=None):
 
 def clear_deleted(imap, uid):
     try:
-        imap.uid("STORE", uid, "-FLAGS.SILENT", rb"(\Deleted)")
+        imap.uid("STORE", uid, "-FLAGS.SILENT", r"(\Deleted)")
     except Exception:
         pass
 
@@ -1318,7 +1319,7 @@ def remove_replaced_draft(imap, uid, before):
         "Retry the same update to finish."
     )
     try:
-        result(imap.uid("STORE", uid, "+FLAGS.SILENT", rb"(\Deleted)"))
+        result(imap.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)"))
         # UID EXPUNGE (RFC 4315) removes only this UID, never other \Deleted mail.
         result(imap.uid("EXPUNGE", uid))
         remaining = result(imap.uid("SEARCH", None, "UID", uid))

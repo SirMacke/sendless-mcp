@@ -38,6 +38,10 @@ All notable changes are listed here. The project follows
   whose message id hashes the Date.
 - A subject in raw 8-bit bytes that are not UTF-8 is read as Latin-1 in the
   backup's subject instead of turning into replacement characters.
+- On Python 3.14, `update_draft`, `set_read` and `set_junk` failed: its
+  imaplib wraps `STORE` flags with string operations, and the broker passed
+  them as bytes. `update_draft` then always reported that the previous version
+  was not removed, leaving both versions in Drafts.
 
 ### Changed
 
