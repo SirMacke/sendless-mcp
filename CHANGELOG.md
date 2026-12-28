@@ -32,7 +32,16 @@ All notable changes are listed here. The project follows
   its Message-ID and exact bytes and reuses it.
 - A revision or backup that the server stored without an `APPENDUID` response
   is found by its Message-ID and checked by content, instead of failing with
-  both versions left in Drafts.
+  both versions left in Drafts. The Message-ID must match exactly (IMAP
+  `SEARCH` also matches it inside another header), a backup is read with its
+  flags and skipped if another client marked it `\Deleted`, and the read is
+  bounded by the backup's own size, which for a 30 MiB draft is a little over
+  30 MiB.
+- Just before the old draft is removed, `update_draft` checks that its backup
+  is still in Trash and not `\Deleted`; otherwise both versions stay in Drafts
+  and a retry saves a new backup. IMAP has no transaction across folders, so a
+  backup deleted by another client in the last few commands of a call is not
+  caught.
 - A backup of a draft without a Date header gets the old draft's INTERNALDATE
   as its Date, so every retry's backup is the same message to Mailspring,
   whose message id hashes the Date.

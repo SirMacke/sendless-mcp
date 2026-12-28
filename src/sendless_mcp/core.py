@@ -978,12 +978,26 @@ def draft_state(imap, uid):
     return None
 
 
+def header_message_id(raw):
+    """The message's one Message-ID, or None if it has none or several."""
+    end, _ = split_headers(raw, 0, len(raw))
+    values = BytesParser(policy=policy.default).parsebytes(raw[:end] + b"\r\n", headersonly=True).get_all("Message-ID")
+    return str(values[0]).strip() if values and len(values) == 1 else None
+
+
 def matching_drafts(imap, message_id):
     ids = result(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"', "DRAFT", "UNDELETED"))
     ids = ids[0].split() if ids and ids[0] else []
     if any(not uid.isdigit() for uid in ids):
         raise MailError("The IMAP server returned an invalid message list.")
-    return [uid.decode("ascii") for uid in ids]
+    # SEARCH HEADER matches substrings, for example the ID in another draft's header comment.
+    exact = []
+    for uid in (value.decode("ascii") for value in ids):
+        rows = result(imap.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"))
+        header = next((row[1] for row in rows if isinstance(row, tuple)), None)  # None: gone since the SEARCH.
+        if header is not None and header_message_id(header) == message_id:
+            exact.append(uid)
+    return exact
 
 
 # Bounded MIME walking over the raw bytes. A draft with 20 MiB of files is about
@@ -1268,14 +1282,42 @@ def internal_date(imap, uid):
     return None
 
 
+def stored_backup(imap, uid, backup):
+    r"""Whether this Trash message is exactly the backup and not marked \Deleted.
+
+    FLAGS comes in the same FETCH as the bytes, so a backup that another client
+    deleted after the SEARCH is not taken for the undo copy. The read is bounded
+    by the backup's own length, which can be a little over the 30 MiB draft limit.
+    """
+    rows = result(imap.uid("FETCH", uid, f"(FLAGS RFC822.SIZE BODY.PEEK[]<0.{len(backup)}>)"))
+    raw, metadata = None, b""
+    for row in rows:
+        if isinstance(row, tuple):
+            metadata += b" " + row[0]
+            raw = row[1] if raw is None else raw
+        elif isinstance(row, bytes):
+            metadata += b" " + row
+    flags = re.search(rb"\bFLAGS \(([^()]*)\)", metadata, re.IGNORECASE)
+    size = SIZE.search(metadata)
+    return (raw == backup and size is not None and int(size[1]) == len(backup)
+            and flags is not None and rb"\deleted" not in flags[1].lower().split())
+
+
 def find_backup(imap, trash, message_id, backup):
-    """Whether Trash already holds exactly this backup: same Message-ID and the same bytes."""
-    select_folder(imap, trash)
+    """Trash's UIDVALIDITY and the UID of a message with exactly the backup's bytes, or None.
+
+    The bytes include the backup's Message-ID header, so a SEARCH hit that only
+    contains message_id as a substring does not match.
+    """
+    validity = select_folder(imap, trash)
     ids = result(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"', "UNDELETED"))
     ids = ids[0].split() if ids and ids[0] else []
     if any(not uid.isdigit() for uid in ids):
         raise MailError("The IMAP server returned an invalid message list.")
-    return any(fetch_whole_draft(imap, uid.decode("ascii")) == backup for uid in ids)
+    for uid in (value.decode("ascii") for value in ids):
+        if stored_backup(imap, uid, backup):
+            return validity, uid
+    return None
 
 
 def save_trash_backup(imap, trash, raw, date=None):
@@ -1286,18 +1328,34 @@ def save_trash_backup(imap, trash, raw, date=None):
     already saved is reused, so a retry does not leave a second one. Trash is
     only ever selected read-only. Nothing is changed in Drafts until the
     backup is confirmed, by APPENDUID or by finding its exact bytes in Trash.
+    Returns the backup's (UIDVALIDITY, UID, size) for backup_kept.
     """
     backup, message_id = trash_backup(raw, date), backup_message_id(raw)
-    if find_backup(imap, trash, message_id, backup):
-        return "reused"
+    if found := find_backup(imap, trash, message_id, backup):
+        return (*found, len(backup))
     response_code(imap, "APPENDUID")  # Discard any stale response code.
     result(imap.append(trash, r"(\Seen)", None, backup))
     code = response_code(imap, "APPENDUID")
     if len(code) == 2 and all(value.isdigit() for value in code):
-        return "saved"
-    if find_backup(imap, trash, message_id, backup):
-        return "saved"
+        return code[0].decode("ascii"), code[1].decode("ascii"), len(backup)
+    if found := find_backup(imap, trash, message_id, backup):
+        return (*found, len(backup))
     raise MailError("The IMAP server did not confirm the Trash copy.")
+
+
+def backup_kept(imap, trash, location):
+    r"""Whether the backup is still in Trash and not marked \Deleted, checked just before the old draft goes.
+
+    A UID's bytes never change within one UIDVALIDITY, so existence, flags and
+    size are enough. IMAP has no transaction across folders: another client can
+    still delete the backup in the few commands between this check and the old
+    draft's UID EXPUNGE, and the old version is then in neither folder.
+    """
+    validity, uid, size = location
+    if select_folder(imap, trash) != validity:
+        return False
+    state = draft_state(imap, uid)
+    return state is not None and rb"\deleted" not in state[0] and state[1] == size
 
 
 def clear_deleted(imap, uid):
@@ -1402,7 +1460,7 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
             raise MailError("Another draft already uses this revision's Message-ID with different content. "
                             "Read Drafts again and revise that draft instead.")
         reuse.append(other)
-    save_trash_backup(imap, trash, previous_raw, internal_date(imap, uid))
+    backup = save_trash_backup(imap, trash, previous_raw, internal_date(imap, uid))
     del previous_raw
     unconfirmed = False
     if not reuse:
@@ -1428,6 +1486,12 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
         raise MailError("The IMAP server did not confirm the revised draft. The previous draft was left in place.")
     entry = with_attachments({"draft": f"{MAILBOX.key}:drafts:{validity}:{max(saved, key=int)}",
                               "message_id": message_id, "from": sender}, files)
+    # Another client may have deleted the backup since it was confirmed; then it is no undo copy.
+    if not backup_kept(imap, trash, backup):
+        raise MailError("The revised draft was saved, but the Trash copy of the previous draft is gone, so the "
+                        "previous draft was left in place. Retry the same update to finish.")
+    if select_folder(imap, drafts, readonly=False) != validity:
+        raise MailError("The Drafts folder changed during the revision. Both versions may remain.")
     outcome = remove_replaced_draft(imap, uid, before)
     if outcome == "changed":
         entry = {**entry, "status": "saved_previous_kept", "previous": draft,
