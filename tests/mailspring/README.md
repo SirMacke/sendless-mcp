@@ -54,10 +54,26 @@ With 1.8.1 each backup is a separate "Replaced draft: Re: Quote request" thread 
 ## Live check in Mailspring
 
 `live_check.py` runs the same flow on a real mailbox that Mailspring syncs, on one
-disposable thread: `run` APPENDs a self-addressed test message to the Inbox (nothing is
-sent), saves a reply draft and revises it twice; `inspect` reads Mailspring's
-`edgehill.db` read-only and reports what shares the conversation; `cleanup` deletes, by
-UID, only the test message, the draft and its "Replaced draft:" backups, after checking
-each one's subject and Message-ID. The IMAP password is read from
-`SENDLESS_CHECK_PASSWORD`. It runs on Windows (Python 3.11 or later) as well. All three
-steps were run against the engine harness's fake server on 2026-12-28.
+disposable thread. It needs Python 3.11 or later and runs on Windows too.
+
+- `run` APPENDs a self-addressed test message to the Inbox (nothing is sent), saves a
+  reply draft and revises it twice. Before each write it records, in the `--state` file,
+  the Message-ID that write creates: the test message, every draft version and every
+  "Replaced draft:" backup. The state file also records the IMAP account.
+- `inspect` opens Mailspring's `edgehill.db` read-only (`mode=ro`) and passes only if the
+  test conversation holds exactly two messages, the test message and the newest draft
+  (marked as a draft, with the newest text), none of them hidden in Trash or Spam, and
+  both backups are synced outside it. `inspect --after-cleanup` passes only when none of
+  the recorded messages is left in Mailspring. Both print NOT YET OR FAIL and exit 1
+  otherwise; Mailspring may need one or two sync passes (about 2 minutes each).
+- `cleanup` uses the account in the state file and deletes, by UID with `UID EXPUNGE`,
+  only messages whose Message-ID is exactly one recorded there, in the Inbox and the
+  server's special-use Drafts and Trash. It works after a failed `run`, and running it
+  twice is harmless.
+
+The IMAP password is read only from `SENDLESS_CHECK_PASSWORD` and never printed.
+
+All four steps were run on 2026-12-28 against the engine harness's fake Dovecot server
+with Python 3.14 (`inspect` passed after one sync pass, `inspect --after-cleanup` after
+two), and `inspect` was checked against hand-built databases that must fail: a backup in
+the conversation, the old draft still listed, an old body, a missing backup.
