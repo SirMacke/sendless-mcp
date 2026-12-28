@@ -3,6 +3,77 @@
 All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 1.8.1 - 2026-12-28
+
+### Fixed
+
+- `update_draft`'s Trash backup no longer joins the conversation. A
+  byte-for-byte `UID COPY` kept the reply's Message-ID, In-Reply-To and
+  References, and Mailspring threads by those headers across folders. Every
+  revised reply therefore showed "One message in this thread is hidden because
+  it was moved to trash or spam", the old text under "Show all messages", and
+  one more message in the thread list's count. The broker now reads the whole
+  old draft and `APPEND`s it to Trash with `\Seen`, without `\Draft`, under its
+  own Message-ID (derived from the old draft, so a retry's second backup is
+  the same message to a client), without In-Reply-To or References, and with
+  the subject "Replaced draft: <subject>". Gmail also threads by subject. The
+  other headers and the body are kept byte for byte. Replayed against the
+  Mailspring sync engine's fake IMAP server
+  ([tests/mailspring](tests/mailspring/README.md)): one sync pass after the
+  revision is picked up, the conversation holds only the original messages and
+  the new draft.
+- Deleting a stale copy of the old draft that an open Mailspring composer
+  saved back no longer deletes the Trash backup, which is now a separate
+  message.
+- Retrying an interrupted `update_draft` no longer saves a second backup. If a
+  call fails after the revision is saved but before the old version is removed
+  (a dropped connection or a failed `UID EXPUNGE`), both versions stay in
+  Drafts, as in 1.8.0. The retry now finds the first call's backup in Trash by
+  its Message-ID and exact bytes and reuses it.
+- A revision or backup that the server stored without an `APPENDUID` response
+  is found by its Message-ID and checked by content, instead of failing with
+  both versions left in Drafts. The Message-ID must match exactly (IMAP
+  `SEARCH` also matches it inside another header), a backup is read with its
+  flags and skipped if another client marked it `\Deleted`, and the read is
+  bounded by the backup's own size, which for a 30 MiB draft is a little over
+  30 MiB.
+- Just before the old draft is removed, `update_draft` checks that its backup
+  is still in Trash and not `\Deleted`; otherwise both versions stay in Drafts
+  and a retry saves a new backup. It then checks that the revision is still in
+  Drafts and not `\Deleted`; otherwise the old draft stays too. IMAP has no
+  transaction across folders, so a backup or revision deleted by another
+  client in the last few commands of a call is not caught.
+- A backup confirmed by `APPENDUID` is not expected to keep the size of the
+  bytes sent, since some servers add a header on `APPEND`.
+- FETCH data is read only from the response that carries the requested UID.
+  An unsolicited FETCH response for another message (RFC 3501 7.4.2), such as
+  its `\Deleted` flag, no longer makes a valid backup look deleted.
+- A Message-ID with a comment or folding around it, such as
+  `<id@example.org> (saved by client)`, is recognised, so a retry reuses such
+  a revision instead of saving another draft with the same Message-ID.
+- A backup of a draft without a Date header gets the old draft's INTERNALDATE
+  as its Date, so every retry's backup is the same message to Mailspring,
+  whose message id hashes the Date.
+- A subject in raw 8-bit bytes that are not UTF-8 is read as Latin-1 in the
+  backup's subject instead of turning into replacement characters.
+- On Python 3.14, `update_draft`, `set_read` and `set_junk` failed: its
+  imaplib wraps `STORE` flags with string operations, and the broker passed
+  them as bytes. `update_draft` then always reported that the previous version
+  was not removed, leaving both versions in Drafts.
+
+### Changed
+
+- `update_draft` never uses `COPY`, selects Trash only read-only (to look for
+  an earlier call's backup), and the 1.7.1 `note`
+  about a Trash copy that could not be unmarked as a draft is gone. If the
+  backup cannot be saved, the call fails before Drafts is changed, as before.
+- A draft larger than 30 MiB (the size the broker reads back; exactly 30 MiB
+  still works) can no longer be revised, even when its files are replaced or a format is given, because
+  its backup needs the whole message.
+- Mailspring may show the old draft for one more sync pass (about two
+  minutes): its local copy now has no copy left on the server, and Mailspring
+  removes such messages on the next pass instead of moving them to Trash.
+
 ## 1.8.0 - 2026-12-18
 
 ### Added

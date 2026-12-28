@@ -19,9 +19,19 @@
   stops working and `update_draft` refuses, so the agent must search Drafts
   again and read your version first.
 - **Trash is the only undo** for a replaced draft. Check your provider's Trash
-  retention. The copy keeps the reply headers, so clients that thread across
-  folders still file it under the conversation: Mailspring hides it in the
-  open conversation but counts it in the thread list's message count.
+  retention. The copy is a separate, read message titled "Replaced draft:
+  <subject>", with its own Message-ID and without In-Reply-To or References,
+  so it stays out of the conversation. To restore it, copy its text into the
+  current draft. Moving it back to Drafts does not make it a draft or a reply
+  again. Drafts over 30 MiB cannot be backed up this way, so they cannot be
+  revised. The broker checks that the copy is still in Trash, and the
+  revision still in Drafts, just before it removes the old version, but IMAP
+  has no transaction across folders: if another mail client deletes the copy,
+  empties Trash or deletes the revision in those last few commands, the old
+  version is lost.
+- **Mailspring may show the old draft for one more sync pass** (about two
+  minutes) after a revision, in the conversation and the Drafts list. Its
+  copy in Drafts is gone, and Mailspring removes it on the next pass.
 - **One call at a time.** Each mailbox's broker serves one connection at a
   time, with a 35-second client timeout (180 seconds for draft writes). That
   serialization is what makes repeated identical saves deduplicate. A request

@@ -13,8 +13,15 @@ Linux with systemd only. Python 3.11+, standard library only.
   general delete.
 - **The password stays in a separate broker** that runs under its own systemd
   user. The agent's process never holds it.
-- **Draft revisions are safe.** The old version is copied to Trash, and the
-  copy confirmed, before it is removed.
+- **Draft revisions are safe.** The old version is saved to Trash, and the
+  copy confirmed; the copy and the revision are checked again just before the
+  old version is removed. If
+  a call is interrupted after the revision is saved but before the old version
+  is removed, both stay in Drafts until the same update is retried; the retry
+  reuses the saved revision and backup. IMAP has no transaction across
+  folders, so another mail client that deletes the backup from Trash, or the
+  revision from Drafts, in the last few commands of a call can still leave
+  the old version in neither folder.
 - **Attachments come only from a locked outbox**: a private 0700 folder that
   refuses symlinks, hard links and hidden files.
 
@@ -82,7 +89,7 @@ is in Trash. For Codex, `.mcp.json` and more mailboxes, see
 | `search_sent` | Searches Sent by recipient, text, Message-ID or thread. |
 | `search_drafts` | Searches Drafts by recipient, Message-ID or thread. |
 | `save_draft` | Saves a new plain-text draft, optionally with clickable links, a reply thread or attachments. |
-| `update_draft` | Replaces a draft; the old version goes to Trash. |
+| `update_draft` | Replaces a draft; the old version goes to Trash as "Replaced draft: ...". |
 | `set_read` | Sets or clears `\Seen`. |
 | `set_junk` | Sets or clears `$Junk` without moving the message. |
 

@@ -8,7 +8,7 @@ consequences. sendless-mcp limits what any sequence of tool calls can do:
 |---|---|
 | The agent sends mail, or is tricked into sending it | No send code exists. Drafts wait in Drafts for a person. If your provider can do it, also give the IMAP login no SMTP rights. |
 | The agent leaks or misuses the IMAP password | The password lives only in the broker. systemd hands it over with `LoadCredential=`, and the broker runs as a separate `DynamicUser`. The agent's user cannot read the credential file, the broker's memory or its environment. |
-| The agent deletes, moves or bulk-flags mail | The broker allowlists operations and arguments before it logs in. Only `update_draft` can set `\Deleted`, and only on the single verified draft it replaced, after a confirmed copy to Trash. |
+| The agent deletes, moves or bulk-flags mail | The broker allowlists operations and arguments before it logs in. Only `update_draft` can set `\Deleted`, and only on the single verified draft it replaced, after a confirmed backup in Trash. |
 | The agent overwrites a draft you are editing | A revision is refused unless the reference still points to the same message (UIDVALIDITY plus UID). The old draft is removed only if its flags and size are unchanged. |
 | Mail content tricks the agent into attaching `~/.ssh/id_ed25519` | Attachments must be regular files inside the outbox. The client opens each path component with `O_NOFOLLOW` and refuses hard links. It re-checks the opened file's real path. |
 | A crafted request exhausts the broker | Every request, response, header, body, attachment count and size is bounded. The broker serves one call at a time. |
@@ -24,11 +24,23 @@ consequences. sendless-mcp limits what any sequence of tool calls can do:
 - **The agent never holds the password.** A small broker process runs under its
   own systemd user and is the only process that holds the IMAP password. The
   agent's MCP client talks to it over a Unix socket.
-- **Safe draft revision.** `update_draft` copies the old version to Trash,
-  confirms the copy, and unmarks that one copy as a draft. It then appends the
+- **Safe draft revision.** `update_draft` reads the whole old version and
+  APPENDs it to Trash as a read, non-draft message with its own Message-ID,
+  without the reply headers, and confirms it with `APPENDUID` or by finding its
+  exact bytes in Trash, which it selects only read-only. It then appends the
   revision and reads it back. Only after that does it remove the old version,
   with `UID EXPUNGE` on that one UID. If anything changed in between, both
-  versions are kept.
+  versions are kept. A call interrupted between the revision's APPEND and the
+  removal also leaves both versions; retrying the same update reuses the
+  revision and the backup and then removes the old version. Revisions and
+  backups are matched by exact Message-ID and content, and a backup marked
+  `\Deleted` is never reused. Just before the removal it checks again that
+  the backup is still in Trash and the revision still in Drafts, neither
+  `\Deleted`. FETCH data is read only from the response carrying the
+  requested UID, so unsolicited FETCH responses for other messages are
+  ignored. Remaining gap: IMAP has no transaction across folders, so another
+  client that deletes the backup or the revision in the few commands between
+  those checks and the `UID EXPUNGE` leaves the old version in neither folder.
 - **Attachments from one folder only.** The client attaches files only from a
   private 0700 outbox folder. It refuses symlinks, hard links and hidden files.
 
