@@ -26,10 +26,13 @@ consequences. sendless-mcp limits what any sequence of tool calls can do:
   agent's MCP client talks to it over a Unix socket.
 - **Safe draft revision.** `update_draft` reads the whole old version and
   APPENDs it to Trash as a read, non-draft message with its own Message-ID,
-  without the reply headers, and confirms it with `APPENDUID`. It then appends
-  the revision and reads it back. Only after that does it remove the old version,
+  without the reply headers, and confirms it with `APPENDUID` or by finding its
+  exact bytes in Trash, which it selects only read-only. It then appends the
+  revision and reads it back. Only after that does it remove the old version,
   with `UID EXPUNGE` on that one UID. If anything changed in between, both
-  versions are kept.
+  versions are kept. A call interrupted between the revision's APPEND and the
+  removal also leaves both versions; retrying the same update reuses the
+  revision and the backup and then removes the old version.
 - **Attachments from one folder only.** The client attaches files only from a
   private 0700 outbox folder. It refuses symlinks, hard links and hidden files.
 

@@ -23,11 +23,12 @@ import sys
 import time
 import unicodedata
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from email import policy
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.parser import BytesParser
-from email.utils import formatdate
+from email.utils import format_datetime, formatdate
 from pathlib import Path
 from typing import NamedTuple
 
@@ -208,8 +209,9 @@ def tool_specs():
              "and an alias that any draft may use. "
              "The previous version is saved to Trash as a separate message titled \"Replaced draft: ...\", "
              "outside the conversation. It is removed from Drafts only after the revision is saved, "
-             "and stays there if it changed meanwhile. Ask the owner to close the draft in their mail "
-             "client first. This cannot send. "
+             "and stays there if it changed meanwhile. If a call fails after the revision is saved, "
+             "retry the same update to finish it. A draft over 30 MiB cannot be revised. "
+             "Ask the owner to close the draft in their mail client first. This cannot send. "
              "Attachments: omit attachments to keep the previous draft's files; pass a list to replace "
              "them, [] to drop them, or a list with keep_attachments true to add to them. "
              "Format: a draft with formatted (HTML) text is revised only with an explicit format, "
@@ -1113,10 +1115,10 @@ def draft_content(raw):
 
 
 def fetch_whole_draft(imap, uid):
-    """The complete stored draft, or None if it is larger than the broker reads back."""
+    """The complete stored message, or None if it is larger than DRAFT_BYTES_LIMIT (30 MiB)."""
     metadata, raw = fetch_message(imap, uid, f"RFC822.SIZE BODY.PEEK[]<0.{DRAFT_BYTES_LIMIT}>")
     size = SIZE.search(metadata)
-    if not size or int(size[1]) != len(raw) or len(raw) >= DRAFT_BYTES_LIMIT:
+    if not size or int(size[1]) != len(raw) or len(raw) > DRAFT_BYTES_LIMIT:
         return None
     return raw
 
@@ -1193,7 +1195,26 @@ REPLACED_SUBJECT_PREFIX = "Replaced draft: "
 THREADING_FIELDS = {b"message-id", b"in-reply-to", b"references", b"subject"}
 
 
-def trash_backup(raw):
+def subject_text(fields, parsed):
+    """The draft's subject as text. Raw 8-bit bytes that are not UTF-8 are read as Latin-1."""
+    subject = str(parsed.get("Subject", ""))
+    if "\ufffd" in subject:
+        raw = next((field.split(b":", 1)[1] for field in fields
+                    if field.split(b":", 1)[0].strip().lower() == b"subject"), b"")
+        if not raw.isascii():
+            try:
+                subject = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                subject = raw.decode("latin-1")
+    return " ".join(subject.split())
+
+
+def backup_message_id(raw):
+    """The backup's Message-ID, derived from the old draft, so every retry names the same message."""
+    return f"<{ID_PREFIX}-replaced-{hashlib.sha256(raw).hexdigest()}@{MAILBOX.address.rsplit('@', 1)[1]}>"
+
+
+def trash_backup(raw, date=None):
     r"""The replaced draft as a message of its own, for Trash.
 
     A byte-for-byte copy keeps the reply's Message-ID, In-Reply-To and
@@ -1202,7 +1223,9 @@ def trash_backup(raw):
     counts it in the thread list. Mailspring threads only by Message-ID and
     References, Gmail also by subject. So the backup gets its own Message-ID,
     no In-Reply-To or References, and a subject starting "Replaced draft: ".
-    The other headers and the body are kept byte for byte.
+    A draft without a Date gets date, the old draft's INTERNALDATE, because
+    Mailspring's message id hashes the Date. The other headers and the body
+    are kept byte for byte.
     """
     end, body = split_headers(raw, 0, len(raw))
     fields = []
@@ -1211,32 +1234,69 @@ def trash_backup(raw):
             fields[-1] += line  # A folded continuation of the field above.
         elif line:
             fields.append(line)
-    subject = BytesParser(policy=policy.default).parsebytes(raw[:end] + b"\r\n", headersonly=True).get("Subject", "")
-    domain = MAILBOX.address.rsplit("@", 1)[1]
-    # Derived from the old draft, so a retried call's second backup is the same message to a client.
-    message_id = f"<{ID_PREFIX}-replaced-{hashlib.sha256(raw).hexdigest()}@{domain}>"
-    kept = b"".join(field for field in fields
-                    if field.split(b":", 1)[0].strip().lower() not in THREADING_FIELDS)
+    names = [field.split(b":", 1)[0].strip().lower() for field in fields]
+    subject = subject_text(fields, BytesParser(policy=policy.default).parsebytes(raw[:end] + b"\r\n", headersonly=True))
+    kept = b"".join(field for name, field in zip(names, fields, strict=True) if name not in THREADING_FIELDS)
     if kept and not kept.endswith(b"\n"):
         kept += b"\r\n"
-    head = (f"Message-ID: {message_id}\r\n".encode("ascii")
-            + policy.SMTP.fold("Subject", (REPLACED_SUBJECT_PREFIX + " ".join(str(subject).split())).rstrip())
-            .encode("ascii"))
+    head = (f"Message-ID: {backup_message_id(raw)}\r\n".encode("ascii")
+            + policy.SMTP.fold("Subject", (REPLACED_SUBJECT_PREFIX + subject).rstrip()).encode("ascii"))
+    if date and b"date" not in names:
+        head += f"Date: {date}\r\n".encode("ascii")
     return head + kept + b"\r\n" + raw[body:]
 
 
-def save_trash_backup(imap, trash, raw):
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+INTERNALDATE = re.compile(rb'INTERNALDATE "([ \d]?\d)-([A-Za-z]{3})-(\d{4}) (\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d)"')
+
+
+def internal_date(imap, uid):
+    """The message's INTERNALDATE as an RFC 5322 date, or None. It is the same on every retry."""
+    for row in result(imap.uid("FETCH", uid, "(INTERNALDATE)")):
+        if isinstance(row, bytes) and (match := INTERNALDATE.search(row)):
+            day, month, year, hour, minute, second, sign, zone_hours, zone_minutes = match.groups()
+            if month.decode("ascii").title() not in MONTHS:
+                return None
+            offset = timedelta(hours=int(zone_hours), minutes=int(zone_minutes)) * (-1 if sign == b"-" else 1)
+            try:
+                return format_datetime(datetime(int(year), MONTHS.index(month.decode("ascii").title()) + 1,
+                                                int(day), int(hour), int(minute), int(second),
+                                                tzinfo=timezone(offset)))
+            except ValueError:
+                return None
+    return None
+
+
+def find_backup(imap, trash, message_id, backup):
+    """Whether Trash already holds exactly this backup: same Message-ID and the same bytes."""
+    select_folder(imap, trash)
+    ids = result(imap.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"', "UNDELETED"))
+    ids = ids[0].split() if ids and ids[0] else []
+    if any(not uid.isdigit() for uid in ids):
+        raise MailError("The IMAP server returned an invalid message list.")
+    return any(fetch_whole_draft(imap, uid.decode("ascii")) == backup for uid in ids)
+
+
+def save_trash_backup(imap, trash, raw, date=None):
     r"""The only write to Trash: keep the replaced draft there before removing it.
 
     APPENDed with \Seen and without \Draft, so mail clients neither list it as
-    a draft nor count it as unread. Nothing is changed in Drafts until the
-    server confirms it with APPENDUID.
+    a draft nor count it as unread. A backup that an earlier, interrupted call
+    already saved is reused, so a retry does not leave a second one. Trash is
+    only ever selected read-only. Nothing is changed in Drafts until the
+    backup is confirmed, by APPENDUID or by finding its exact bytes in Trash.
     """
+    backup, message_id = trash_backup(raw, date), backup_message_id(raw)
+    if find_backup(imap, trash, message_id, backup):
+        return "reused"
     response_code(imap, "APPENDUID")  # Discard any stale response code.
-    result(imap.append(trash, r"(\Seen)", None, trash_backup(raw)))
+    result(imap.append(trash, r"(\Seen)", None, backup))
     code = response_code(imap, "APPENDUID")
-    if len(code) != 2 or not all(value.isdigit() for value in code):
-        raise MailError("The IMAP server did not confirm the Trash copy.")
+    if len(code) == 2 and all(value.isdigit() for value in code):
+        return "saved"
+    if find_backup(imap, trash, message_id, backup):
+        return "saved"
+    raise MailError("The IMAP server did not confirm the Trash copy.")
 
 
 def clear_deleted(imap, uid):
@@ -1341,19 +1401,27 @@ def update_draft(imap, draft, to, subject, body, reply_to=None, from_address=Non
             raise MailError("Another draft already uses this revision's Message-ID with different content. "
                             "Read Drafts again and revise that draft instead.")
         reuse.append(other)
-    save_trash_backup(imap, trash, previous_raw)
+    save_trash_backup(imap, trash, previous_raw, internal_date(imap, uid))
     del previous_raw
+    unconfirmed = False
     if not reuse:
         response_code(imap, "APPENDUID")  # Discard any stale response code.
         result(imap.append(drafts, r"(\Draft)", None, wire))
         code = response_code(imap, "APPENDUID")
-        if len(code) != 2 or code[0].decode("ascii", "replace") != validity or not code[1].isdigit():
+        if len(code) == 2 and code[0].decode("ascii", "replace") == validity and code[1].isdigit():
+            reuse = [code[1].decode("ascii")]
+        elif code:
             raise MailError("The IMAP server did not confirm the revised draft. The previous draft was left in place.")
-        reuse = [code[1].decode("ascii")]
+        else:
+            unconfirmed = True
     if select_folder(imap, drafts, readonly=False) != validity:
         raise MailError("The Drafts folder changed during the revision. Both versions may remain.")
     found = set(matching_drafts(imap, message_id))
     del wire
+    if unconfirmed:
+        # No APPENDUID. Before the APPEND no other draft had this Message-ID, so a draft that has it
+        # now is the revision; it is still checked by content below.
+        reuse = sorted(found)
     saved = [value for value in reuse if value in found and value != uid and same_content(imap, value, expected)]
     if not saved:
         raise MailError("The IMAP server did not confirm the revised draft. The previous draft was left in place.")

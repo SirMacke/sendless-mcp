@@ -14,7 +14,10 @@ Linux with systemd only. Python 3.11+, standard library only.
 - **The password stays in a separate broker** that runs under its own systemd
   user. The agent's process never holds it.
 - **Draft revisions are safe.** The old version is saved to Trash, and the
-  copy confirmed, before it is removed.
+  copy confirmed, before it is removed. If a call is interrupted after the
+  revision is saved but before the old version is removed, both stay in
+  Drafts until the same update is retried; the retry reuses the saved
+  revision and backup.
 - **Attachments come only from a locked outbox**: a private 0700 folder that
   refuses symlinks, hard links and hidden files.
 

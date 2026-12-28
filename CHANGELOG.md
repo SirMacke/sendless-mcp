@@ -25,14 +25,28 @@ All notable changes are listed here. The project follows
 - Deleting a stale copy of the old draft that an open Mailspring composer
   saved back no longer deletes the Trash backup, which is now a separate
   message.
+- Retrying an interrupted `update_draft` no longer saves a second backup. If a
+  call fails after the revision is saved but before the old version is removed
+  (a dropped connection or a failed `UID EXPUNGE`), both versions stay in
+  Drafts, as in 1.8.0. The retry now finds the first call's backup in Trash by
+  its Message-ID and exact bytes and reuses it.
+- A revision or backup that the server stored without an `APPENDUID` response
+  is found by its Message-ID and checked by content, instead of failing with
+  both versions left in Drafts.
+- A backup of a draft without a Date header gets the old draft's INTERNALDATE
+  as its Date, so every retry's backup is the same message to Mailspring,
+  whose message id hashes the Date.
+- A subject in raw 8-bit bytes that are not UTF-8 is read as Latin-1 in the
+  backup's subject instead of turning into replacement characters.
 
 ### Changed
 
-- `update_draft` never uses `COPY` or selects Trash, and the 1.7.1 `note`
+- `update_draft` never uses `COPY`, selects Trash only read-only (to look for
+  an earlier call's backup), and the 1.7.1 `note`
   about a Trash copy that could not be unmarked as a draft is gone. If the
   backup cannot be saved, the call fails before Drafts is changed, as before.
-- A draft larger than 30 MiB (the size the broker reads back) can no longer
-  be revised, even when its files are replaced or a format is given, because
+- A draft larger than 30 MiB (the size the broker reads back; exactly 30 MiB
+  still works) can no longer be revised, even when its files are replaced or a format is given, because
   its backup needs the whole message.
 - Mailspring may show the old draft for one more sync pass (about two
   minutes): its local copy now has no copy left on the server, and Mailspring

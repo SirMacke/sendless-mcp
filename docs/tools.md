@@ -82,5 +82,10 @@ or from before the server renumbered a folder, is refused.
 - `saved_previous_missing`: the old draft left Drafts during the call, for
   example because it was sent.
 
+If a call fails after the revision is saved (a dropped connection, or the
+server did not remove the old version), both versions are in Drafts. Retry the
+same update: it finds the saved revision and the Trash backup by Message-ID and
+content, saves neither again, and removes the old version.
+
 Size limits and draft-editing caveats are in
 [Limits and security notes](security.md).
